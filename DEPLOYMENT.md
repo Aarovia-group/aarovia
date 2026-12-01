@@ -12,6 +12,7 @@
 - Build Command: `npm run build`
 - Output Directory: `dist`
 - Install Command: `npm install`
+- Vercel production builds apply Prisma migrations; Preview builds generate the Prisma client and type-check without connecting to a database.
 - Example env file: `apps/api/.env.example`
 
 #### Required Environment Variables
