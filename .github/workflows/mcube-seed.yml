@@ -1,0 +1,307 @@
+name: MCUBE additive seed
+
+on:
+  workflow_dispatch:
+    inputs:
+      approve_seed:
+        description: Confirm the approved feature branch and production seed
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcube-additive-seed
+  cancel-in-progress: false
+
+jobs:
+  seed:
+    if: github.ref == 'refs/heads/main' && inputs.approve_seed
+    runs-on: ubuntu-latest
+    environment: MCUBE-Seed
+    timeout-minutes: 20
+    env:
+      EXPECTED_ROUTES_JSON: '[{"did":"9071130146","project":"Veda Vilasa","channel":"DIGITAL","agent":"Chirag","outgoingDid":"8071439584"},{"did":"9071130169","project":"Quiet Estate","channel":"DIGITAL","agent":"Santhosh","outgoingDid":"8071439584"}]'
+      EXPECTED_PHONE: '+919187980591'
+      EXPECTED_OUTBOUND_DEFAULT: '9187980591'
+    steps:
+      - name: Check out approved feature branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: feature/aarovia-contact-payload-fix
+          persist-credentials: false
+
+      - name: Verify additive-only seed support
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs')
+          const routes = JSON.parse(process.env.EXPECTED_ROUTES_JSON)
+          const seed = fs.readFileSync('apps/api/prisma/seed-mcube-incoming-dids.ts', 'utf8')
+          const routing = fs.readFileSync('apps/api/src/services/incoming-call-routing.ts', 'utf8')
+          const additiveMatch = seed.match(/const ADDITIVE_DIDS = \[([^\]]*)\]/)
+          const configuredDids = additiveMatch
+            ? [...additiveMatch[1].matchAll(/'([^']+)'/g)].map((match) => match[1]).sort()
+            : []
+          const expectedDids = routes.map((route) => route.did).sort()
+          const routeDefinitionsMatch = routes.every((route) => {
+            const definition = `{ did: '${route.did}', projects: ['${route.project}'], channel: '${route.channel}', agents: ['${route.agent}'], outgoingDid: '${route.outgoingDid}' }`
+            return seed.includes(definition)
+          })
+          const checks = [
+            seed.includes("process.argv.includes('--new-only')"),
+            JSON.stringify(configuredDids) === JSON.stringify(expectedDids),
+            routeDefinitionsMatch,
+            seed.includes(`data: { phone: '${process.env.EXPECTED_PHONE}' }`),
+            routing.includes(`santhosh: '${process.env.EXPECTED_OUTBOUND_DEFAULT}'`),
+          ]
+          if (checks.some((check) => !check)) {
+            console.error('Additive-only source preflight failed; expected values are withheld.')
+            process.exit(1)
+          }
+          console.log('Additive-only source preflight passed; values are withheld.')
+          NODE
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install API workspace dependencies
+        env:
+          DATABASE_URL: postgresql://seed:seed@127.0.0.1:5432/seed
+        run: npm ci --workspace=apps/api
+
+      - name: Generate Prisma client
+        working-directory: apps/api
+        env:
+          DATABASE_URL: postgresql://seed:seed@127.0.0.1:5432/seed
+        run: npx prisma generate --schema prisma/schema.prisma
+
+      - name: Prepare read-only verification script
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/mcube-verify.cjs" <<'NODE'
+          const fs = require('node:fs')
+          const { PrismaClient } = require('@prisma/client')
+          const prisma = new PrismaClient()
+
+          const normalizeName = (value) => value.trim().replace(/\s+/g, ' ').toLowerCase()
+          const expectedRoutes = () => JSON.parse(process.env.EXPECTED_ROUTES_JSON)
+          const same = (left, right) => JSON.stringify(left) === JSON.stringify(right)
+
+          const canonicalMapping = (mapping) => ({
+            did: mapping.did,
+            projectId: mapping.projectId,
+            projectName: mapping.project?.name ?? null,
+            channel: mapping.channel,
+            isActive: mapping.isActive,
+            outgoingDid: mapping.outgoingDid,
+            agentAssignments: mapping.assignedAgents.map(({ position, userId, user }) => ({
+              position,
+              userId,
+              agentName: user.name,
+            })),
+          })
+
+          const readMappings = async () => {
+            const mappings = await prisma.incomingCallDid.findMany({
+              orderBy: { did: 'asc' },
+              select: {
+                did: true,
+                projectId: true,
+                project: { select: { name: true } },
+                channel: true,
+                isActive: true,
+                outgoingDid: true,
+                assignedAgents: {
+                  orderBy: [{ position: 'asc' }, { userId: 'asc' }],
+                  select: { position: true, userId: true, user: { select: { name: true } } },
+                },
+              },
+            })
+            return mappings.map(canonicalMapping)
+          }
+
+          const readSanthoshPhone = async () => {
+            const seed = fs.readFileSync('prisma/seed-mcube-incoming-dids.ts', 'utf8')
+            const emailMatch = seed.match(/where: \{ email: '([^']+)' \}/)
+            if (!emailMatch) throw new Error('Configured CRM user could not be resolved.')
+            const user = await prisma.user.findUnique({
+              where: { email: emailMatch[1] },
+              select: { phone: true },
+            })
+            if (!user) throw new Error('Configured CRM user was not found.')
+            return user.phone
+          }
+
+          const resolveExpectedRoutes = async () => {
+            const [projects, users] = await Promise.all([
+              prisma.project.findMany({ select: { id: true, name: true } }),
+              prisma.user.findMany({ where: { isActive: true }, select: { id: true, name: true } }),
+            ])
+            return expectedRoutes().map((route) => {
+              const projectMatches = projects.filter((project) => normalizeName(project.name) === normalizeName(route.project))
+              const agentMatches = users.filter((user) => normalizeName(user.name) === normalizeName(route.agent))
+              if (projectMatches.length !== 1 || agentMatches.length !== 1) {
+                throw new Error('An approved target project or active agent was missing or ambiguous.')
+              }
+              return {
+                ...route,
+                projectId: projectMatches[0].id,
+                agentId: agentMatches[0].id,
+                agentName: agentMatches[0].name,
+              }
+            })
+          }
+
+          const mappingMatchesExpected = (mapping, expected) => Boolean(mapping)
+            && mapping.did === expected.did
+            && mapping.projectId === expected.projectId
+            && normalizeName(mapping.projectName || '') === normalizeName(expected.project)
+            && mapping.channel === expected.channel
+            && mapping.isActive === true
+            && mapping.outgoingDid === expected.outgoingDid
+            && same(mapping.agentAssignments, [{
+              position: 0,
+              userId: expected.agentId,
+              agentName: expected.agentName,
+            }])
+
+          const appendReport = (lines) => {
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`)
+          }
+
+          const capture = async () => {
+            const [mappings, santhoshPhone, targets] = await Promise.all([
+              readMappings(),
+              readSanthoshPhone(),
+              resolveExpectedRoutes(),
+            ])
+            if (!mappings.length) throw new Error('No existing DID mappings were found in the baseline.')
+            const byDid = new Map(mappings.map((mapping) => [mapping.did, mapping]))
+            if (targets.some((target) => byDid.has(target.did) && !mappingMatchesExpected(byDid.get(target.did), target))) {
+              throw new Error('An approved target DID already exists with an unexpected mapping.')
+            }
+            const snapshot = { mappings, santhoshPhone, targets }
+            fs.writeFileSync(process.env.SNAPSHOT_PATH, JSON.stringify(snapshot), { mode: 0o600 })
+            fs.chmodSync(process.env.SNAPSHOT_PATH, 0o600)
+            console.log(`Read-only baseline captured for ${mappings.length} DID mappings; values are withheld.`)
+          }
+
+          const verify = async () => {
+            const baseline = JSON.parse(fs.readFileSync(process.env.SNAPSHOT_PATH, 'utf8'))
+            const [mappings, santhoshPhone] = await Promise.all([readMappings(), readSanthoshPhone()])
+            const beforeByDid = new Map(baseline.mappings.map((mapping) => [mapping.did, mapping]))
+            const afterByDid = new Map(mappings.map((mapping) => [mapping.did, mapping]))
+            const allowedDids = new Set(baseline.targets.map((target) => target.did))
+            const existingUnchanged = baseline.mappings.every((before) => same(before, afterByDid.get(before.did)))
+            const onlyApprovedAdds = mappings.every((after) => beforeByDid.has(after.did) || allowedDids.has(after.did))
+            const targetResults = baseline.targets.map((target) => mappingMatchesExpected(afterByDid.get(target.did), target))
+            const phoneMatches = santhoshPhone === process.env.EXPECTED_PHONE
+            const routing = fs.readFileSync('src/services/incoming-call-routing.ts', 'utf8')
+            const outboundDefaultMatches = routing.includes(`santhosh: '${process.env.EXPECTED_OUTBOUND_DEFAULT}'`)
+            const seedSucceeded = process.env.SEED_OUTCOME === 'success'
+            const checks = [
+              ['Seed command completed', seedSucceeded],
+              [`All ${baseline.mappings.length} pre-existing DID mappings and assignments unchanged`, existingUnchanged],
+              ['No unapproved DID mappings were added', onlyApprovedAdds],
+              ['Approved DID mapping A is correct', targetResults[0] === true],
+              ['Approved DID mapping B is correct', targetResults[1] === true],
+              ['Approved CRM phone correction is correct', phoneMatches],
+              ['MCUBE outbound default matches the approved correction', outboundDefaultMatches],
+            ]
+            const lines = [
+              '## MCUBE additive seed verification',
+              `- DID mapping row count (before/after): ${baseline.mappings.length}/${mappings.length}`,
+              '- Compared fields: project, channel, active state, outgoing DID, ordered agent assignments.',
+              ...checks.map(([label, passed]) => `- ${label}: **${passed ? 'PASS' : 'FAIL'}**`),
+              '- Baseline details and personal data are withheld from the report.',
+            ]
+            appendReport(lines)
+            const failed = checks.some(([, passed]) => !passed)
+            console.log(`Post-seed verification ${failed ? 'failed' : 'passed'}; details are in the sanitized summary.`)
+            if (failed) process.exitCode = 1
+          }
+
+          const mode = process.argv[2]
+          const operation = mode === 'capture' ? capture : mode === 'verify' ? verify : null
+          const main = async () => {
+            try {
+              if (!operation) throw new Error('Verification mode is invalid.')
+              await operation()
+            } catch {
+              if (mode === 'verify') {
+                appendReport([
+                  '## MCUBE additive seed verification',
+                  '- Post-seed verification: **FAIL**',
+                  '- Sensitive values and database diagnostics are withheld.',
+                ])
+              }
+              console.error(`${mode === 'capture' ? 'Baseline capture' : 'Post-seed verification'} failed; details are withheld.`)
+              process.exitCode = 1
+            } finally {
+              try {
+                await prisma.$disconnect()
+              } catch {
+                console.error('Database client cleanup failed; details are withheld.')
+                process.exitCode = 1
+              }
+            }
+          }
+          main()
+          NODE
+
+      - name: Capture read-only production baseline
+        id: baseline
+        working-directory: apps/api
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SNAPSHOT_PATH: ${{ runner.temp }}/mcube-baseline-${{ github.run_id }}.json
+        run: node "$RUNNER_TEMP/mcube-verify.cjs" capture
+
+      - name: Run additive-only MCUBE seed
+        id: seed
+        continue-on-error: true
+        working-directory: apps/api
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SEED_LOG_PATH: ${{ runner.temp }}/mcube-seed-${{ github.run_id }}.log
+        run: |
+          if npx ts-node prisma/seed-mcube-incoming-dids.ts --new-only > "$SEED_LOG_PATH" 2>&1; then
+            echo "Additive seed command completed; command output is withheld."
+          else
+            status=$?
+            echo "::error::Additive seed command failed with exit status $status; command output is withheld."
+            exit "$status"
+          fi
+
+      - name: Verify production changes and write sanitized report
+        id: verify
+        if: always() && steps.baseline.outcome == 'success'
+        working-directory: apps/api
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SNAPSHOT_PATH: ${{ runner.temp }}/mcube-baseline-${{ github.run_id }}.json
+          SEED_OUTCOME: ${{ steps.seed.outcome }}
+        run: node "$RUNNER_TEMP/mcube-verify.cjs" verify
+
+      - name: Report blocked verification
+        if: always() && steps.baseline.outcome != 'success'
+        run: |
+          {
+            echo '## MCUBE additive seed verification'
+            echo '- Pre-seed checks did not complete; seed was not run and no production write was attempted.'
+            echo '- Sensitive values and database diagnostics are withheld.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temporary verification data
+        if: always()
+        env:
+          SNAPSHOT_PATH: ${{ runner.temp }}/mcube-baseline-${{ github.run_id }}.json
+          SEED_LOG_PATH: ${{ runner.temp }}/mcube-seed-${{ github.run_id }}.log
+        run: rm -f -- "$RUNNER_TEMP/mcube-verify.cjs" "$SNAPSHOT_PATH" "$SEED_LOG_PATH"
