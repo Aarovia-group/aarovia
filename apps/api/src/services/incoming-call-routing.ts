@@ -17,7 +17,7 @@ export const DEFAULT_MCUBE_EXECUTIVE_NUMBERS: Record<string, string> = {
   mahesh: '9187980592',
   maruthi: '9187980598',
   nithin: '9187980593',
-  santhosh: '9187980597',
+  santhosh: '9187980591',
   vinod: '9187980594',
   ravi: '9342393549',
   admin: '9342393549',

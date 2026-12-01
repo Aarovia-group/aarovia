@@ -37,7 +37,8 @@
 - Configure MCUBE to send its call-completion callback to `https://aarovia-api.vercel.app/api/voice/callback?token=<MCUBE_WEBHOOK_TOKEN>`.
 - Set `MCUBE_WEBHOOK_TOKEN` on the `aarovia-api` Vercel project. The callback also accepts this token in the `x-mcube-webhook-token` header. If the variable is unset, token validation is disabled.
 - MCUBE pop-up notifications can use `/api/voice/popup`; they are acknowledged without creating leads.
-- Apply the inbound call migration and run `npx ts-node prisma/seed-mcube-incoming-dids.ts` from `apps/api` to populate project, channel, and assigned-agent routes. The seed script only adds/updates mappings and never deletes leads or users.
+- Apply the inbound call migration and run `npx ts-node prisma/seed-mcube-incoming-dids.ts` from `apps/api` to populate project, channel, and assigned-agent routes. For production additions that must not rewrite existing DIDs, pass `--new-only`; it creates only the two new mappings and skips any DID already present. Omitting the flag retains the standard full-seed behavior.
+- The seed preserves existing DID agent assignments, adds Veda Vilasa DID `9071130146` for Chirag and Quiet Estate DID `9071130169` for Santhosh, and updates Santhosh's CRM/MCUBE executive number to `+919187980591`.
 - The CRM matches calls by mobile, mapped project, and assigned agent; calls to unconfigured DIDs still create unassigned leads without a project.
 - This callback records calls after MCUBE sends call details; MCUBE must separately configure inbound DID/agent ringing and enable callback delivery. Verify delivery in the `aarovia-api` Vercel runtime logs.
 
