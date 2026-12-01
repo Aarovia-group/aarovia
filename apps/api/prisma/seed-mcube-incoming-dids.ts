@@ -9,6 +9,8 @@ const routes = [
   { did: '9071127140', projects: ['Lake Estate', 'Lake Estate - ATL/BTL'], channel: 'ATL_BTL', agents: ['Chirag', 'Amar', 'Santhosh'], outgoingDid: '8071439584' },
   { did: '9071127154', projects: ['Primia', 'SA Global - Primia', 'SA Global - Primia - Digital'], channel: 'DIGITAL', agents: ['Vinod', 'Amar'], outgoingDid: '8071439585' },
   { did: '9071127168', projects: ['SA Global - Verzure', 'SA Global - Verzure - Digital'], channel: 'DIGITAL', agents: ['Vinod', 'Amar'], outgoingDid: '8071439585' },
+  { did: '9071130146', projects: ['Veda Vilasa'], channel: 'DIGITAL', agents: ['Chirag'], outgoingDid: '8071439584' },
+  { did: '9071130169', projects: ['Quiet Estate'], channel: 'DIGITAL', agents: ['Santhosh'], outgoingDid: '8071439584' },
 ] satisfies Array<{
   did: string
   projects: string[]
@@ -17,6 +19,9 @@ const routes = [
   outgoingDid: string
 }>
 
+const ADDITIVE_DIDS = ['9071130146', '9071130169']
+const newOnly = process.argv.includes('--new-only')
+const routesToSeed = newOnly ? routes.filter(route => ADDITIVE_DIDS.includes(route.did)) : routes
 const normalizeName = (value: string) => value.trim().replace(/\s+/g, ' ').toLowerCase()
 
 async function main() {
@@ -28,10 +33,10 @@ async function main() {
 
   await prisma.user.updateMany({
     where: { email: 'santhosh@aaroviagroup.com' },
-    data: { phone: '+919187980597' },
+    data: { phone: '+919187980591' },
   })
 
-  for (const route of routes) {
+  for (const route of routesToSeed) {
     const project = route.projects
       .map(name => projects.find(candidate => normalizeName(candidate.name) === normalizeName(name)))
       .find(Boolean)
@@ -45,6 +50,41 @@ async function main() {
     }
 
     const existing = await prisma.incomingCallDid.findUnique({ where: { did: route.did }, select: { id: true } })
+    if (newOnly && existing) {
+      console.info('[Voice] additive MCUBE DID seed skipped existing mapping', { did: route.did })
+      continue
+    }
+
+    if (newOnly) {
+      if (!project) throw new Error(`Project was not found for additive MCUBE DID ${route.did}`)
+      const resolvedAgents = assignedUsers.map(({ requestedName, user }) => {
+        if (!user) throw new Error(`Active CRM user ${requestedName} was not found for additive MCUBE DID ${route.did}`)
+        return user
+      })
+      const didMapping = await prisma.$transaction(async transaction => {
+        const createdMapping = await transaction.incomingCallDid.create({
+          data: {
+            did: route.did,
+            projectId: project.id,
+            channel: route.channel,
+            outgoingDid: route.outgoingDid,
+            isActive: true,
+          },
+        })
+
+        await transaction.incomingCallDidAgent.createMany({
+          data: resolvedAgents.map((user, position) => ({
+            incomingCallDidId: createdMapping.id,
+            userId: user.id,
+            position,
+          })),
+        })
+        return createdMapping
+      })
+      created.push(didMapping.did)
+      continue
+    }
+
     const didMapping = await prisma.incomingCallDid.upsert({
       where: { did: route.did },
       update: {
