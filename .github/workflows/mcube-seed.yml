@@ -115,9 +115,13 @@ jobs:
               for (const migration of migrations) {
                 const migrationFile = `${migrationsPath}/${migration}/migration.sql`
                 if (!fs.existsSync(migrationFile)) stop('migration-file-not-found')
+                const raw = fs.readFileSync(migrationFile)
+                const lf = raw.toString('utf8').replace(/\r\n/g, '\n')
+                const crlf = lf.replace(/\n/g, '\r\n')
+                const checksum = (content) => crypto.createHash('sha256').update(content).digest('hex')
                 migrationChecksums.set(
                   migration,
-                  crypto.createHash('sha256').update(fs.readFileSync(migrationFile)).digest('hex'),
+                  new Set([checksum(raw), checksum(lf), checksum(crlf)]),
                 )
               }
               const table = await prisma.$queryRaw`SELECT to_regclass('"_prisma_migrations"')::text AS name`
@@ -143,7 +147,7 @@ jobs:
               }
               const checksumMismatches = [...new Set(
                 rows
-                  .filter((row) => row.finished_at && migrationChecksums.get(row.migration_name) !== row.checksum)
+                  .filter((row) => row.finished_at && !migrationChecksums.get(row.migration_name).has(row.checksum))
                   .map((row) => row.migration_name),
               )]
               if (checksumMismatches.length > 0) {
