@@ -117,7 +117,20 @@ jobs:
                 SELECT migration_name, finished_at, rolled_back_at
                 FROM "_prisma_migrations"
               `
-              if (rows.some((row) => !migrations.includes(row.migration_name))) stop('unrecognized-migration-record')
+              const unrecognizedMigrations = [...new Set(
+                rows
+                  .filter((row) => !migrations.includes(row.migration_name))
+                  .map((row) => row.migration_name),
+              )]
+              if (unrecognizedMigrations.length > 0) {
+                const safeNames = unrecognizedMigrations.map((name) =>
+                  typeof name === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(name)
+                    ? name
+                    : '[nonstandard-name]',
+                )
+                console.error(`Unrecognized migration records (${safeNames.length}): ${safeNames.join(', ')}`)
+                stop('unrecognized-migration-record')
+              }
               if (rows.some((row) => !row.finished_at && !row.rolled_back_at)) stop('unfinished-migration-record')
               if (rows.some((row) => row.rolled_back_at)) stop('rolled-back-migration-record')
 
