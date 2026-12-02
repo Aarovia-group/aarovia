@@ -44,12 +44,12 @@ jobs:
     timeout-minutes: 20
     env:
       EXPECTED_MIGRATION: 20261201000000_add_lead_sources_followup_reminders
-      APPROVED_SOURCE_SHA: 3a8d28326475e886da8c4307c18c43f2a7fa3374
+      APPROVED_SOURCE_SHA: ce0f85e70d22c292cb83e46dd5d320d44971e6cd
     steps:
       - name: Check out approved migration source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 3a8d28326475e886da8c4307c18c43f2a7fa3374
+          ref: ce0f85e70d22c292cb83e46dd5d320d44971e6cd
           persist-credentials: false
 
       - name: Verify approved source revision
