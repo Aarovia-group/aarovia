@@ -327,7 +327,7 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/mcube-verify.cjs" <<'NODE'
           const fs = require('node:fs')
-          const { PrismaClient } = require('@prisma/client')
+          const { PrismaClient } = require(require.resolve('@prisma/client', { paths: [process.cwd()] }))
           const prisma = new PrismaClient()
 
           const normalizeName = (value) => value.trim().replace(/\s+/g, ' ').toLowerCase()
