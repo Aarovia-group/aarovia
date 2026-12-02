@@ -17,7 +17,8 @@ export const DEFAULT_MCUBE_EXECUTIVE_NUMBERS: Record<string, string> = {
   mahesh: '9187980592',
   maruthi: '9187980598',
   nithin: '9187980593',
-  santhosh: '9187980591',
+  'n santhosh': '9187980591',
+  santhosh: '9187980597',
   vinod: '9187980594',
   ravi: '9342393549',
   admin: '9342393549',
@@ -44,6 +45,7 @@ export const DEFAULT_OUTGOING_DID_ROUTES: OutgoingDidRoute[] = [
   { agentName: 'Chirag', outgoingDid: '8071439584' },
   { agentName: 'Amar', outgoingDid: '8071439584' },
   { agentName: 'Santhosh', outgoingDid: '8071439584', projectName: 'Lake Estate' },
+  { agentName: 'N Santhosh', outgoingDid: '9071130169', projectName: 'Quiet Estate' },
   { agentName: 'Amar', outgoingDid: '8071439585', projectName: 'SA Global' },
   { agentName: 'Vinod', outgoingDid: '8071439585' },
   { agentName: 'Admin', outgoingDid: '8071439585' },
@@ -53,9 +55,12 @@ const normalizeAgentName = (value: string) => value.toLowerCase().replace(/[^a-z
 
 export const getMcubeExecutiveNumber = (agentName?: string | null, fallback?: string) => {
   const normalizedName = normalizeAgentName(agentName || '')
-  const executiveName = Object.keys(DEFAULT_MCUBE_EXECUTIVE_NUMBERS)
-    .find(name => normalizedName === name || normalizedName.startsWith(name))
-  return executiveName ? DEFAULT_MCUBE_EXECUTIVE_NUMBERS[executiveName] : fallback
+  const executive = Object.entries(DEFAULT_MCUBE_EXECUTIVE_NUMBERS)
+    .find(([name]) => {
+      const normalizedExecutiveName = normalizeAgentName(name)
+      return normalizedName === normalizedExecutiveName || normalizedName.startsWith(normalizedExecutiveName)
+    })
+  return executive?.[1] ?? fallback
 }
 
 const canonicalizeOutgoingDidRoutes = (routes: OutgoingDidRoute[]) => {
