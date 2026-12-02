@@ -1,8 +1,13 @@
-name: MCUBE additive seed
+name: MCUBE protected migration and seed
 
 on:
   workflow_dispatch:
     inputs:
+      approve_migration:
+        description: Confirm the single approved production migration
+        required: true
+        type: boolean
+        default: false
       approve_seed:
         description: Confirm the approved feature branch and production seed
         required: true
@@ -13,12 +18,195 @@ permissions:
   contents: read
 
 concurrency:
-  group: mcube-additive-seed
+  group: mcube-production-db-ops
   cancel-in-progress: false
 
 jobs:
+  validate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require exactly one protected operation
+        env:
+          APPROVE_MIGRATION: ${{ inputs.approve_migration }}
+          APPROVE_SEED: ${{ inputs.approve_seed }}
+        run: |
+          if [ "$APPROVE_MIGRATION" = "$APPROVE_SEED" ]; then
+            echo "::error::Select exactly one operation and dispatch again."
+            exit 1
+          fi
+
+  migrate:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && needs.validate.result == 'success' && inputs.approve_migration
+    runs-on: ubuntu-latest
+    environment: MCUBE-Seed
+    timeout-minutes: 20
+    env:
+      EXPECTED_MIGRATION: 20261201000000_add_lead_sources_followup_reminders
+      APPROVED_SOURCE_SHA: 3a8d28326475e886da8c4307c18c43f2a7fa3374
+    steps:
+      - name: Check out approved migration source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 3a8d28326475e886da8c4307c18c43f2a7fa3374
+          persist-credentials: false
+
+      - name: Verify approved source revision
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$APPROVED_SOURCE_SHA" ]; then
+            echo "::error::Approved migration source did not match the reviewed commit."
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install API workspace dependencies
+        env:
+          DATABASE_URL: postgresql://seed:seed@127.0.0.1:5432/seed
+        run: npm ci --workspace=apps/api
+
+      - name: Generate Prisma client
+        working-directory: apps/api
+        env:
+          DATABASE_URL: postgresql://seed:seed@127.0.0.1:5432/seed
+        run: npx prisma generate --schema prisma/schema.prisma
+
+      - name: Prepare migration guard
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/mcube-migration-guard.cjs" <<'NODE'
+          const fs = require('node:fs')
+          const { PrismaClient } = require(require.resolve('@prisma/client', { paths: [process.cwd()] }))
+
+          const expected = process.env.EXPECTED_MIGRATION
+          const expectedEnumValues = ['CHANNEL_PARTNER', 'HOARDING', 'WOODEN_BOARDS']
+          const migrationsPath = 'prisma/migrations'
+          const migrations = fs.readdirSync(migrationsPath, { withFileTypes: true })
+            .filter((entry) => entry.isDirectory())
+            .map((entry) => entry.name)
+            .sort()
+
+          const appendOutput = (value) => {
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `apply_migration=${value}\n`)
+          }
+
+          const appendSummary = (message) => {
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `- ${message}\n`)
+          }
+
+          const run = async (mode) => {
+            const prisma = new PrismaClient()
+            try {
+              if (!migrations.includes(expected)) throw new Error()
+              const table = await prisma.$queryRaw`SELECT to_regclass('"_prisma_migrations"')::text AS name`
+              if (!table[0]?.name) throw new Error()
+
+              const rows = await prisma.$queryRaw`
+                SELECT migration_name, finished_at, rolled_back_at
+                FROM "_prisma_migrations"
+              `
+              if (rows.some((row) => !migrations.includes(row.migration_name))) throw new Error()
+              if (rows.some((row) => !row.finished_at && !row.rolled_back_at)) throw new Error()
+              if (rows.some((row) => row.rolled_back_at)) throw new Error()
+
+              const applied = new Set(
+                rows.filter((row) => row.finished_at).map((row) => row.migration_name),
+              )
+              const pending = migrations.filter((migration) => !applied.has(migration))
+              const enumRows = await prisma.$queryRaw`
+                SELECT e.enumlabel::text AS label
+                FROM pg_enum AS e
+                JOIN pg_type AS t ON t.oid = e.enumtypid
+                JOIN pg_namespace AS n ON n.oid = t.typnamespace
+                WHERE n.nspname = current_schema() AND t.typname = 'LeadSource'
+              `
+              const presentEnumValues = new Set(enumRows.map((row) => row.label))
+              const presentTargetValues = expectedEnumValues.filter((value) => presentEnumValues.has(value))
+              const columnRows = await prisma.$queryRaw`
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'leads'
+                  AND column_name = 'followupReminderSentAt'
+              `
+              const columnPresent = columnRows.length === 1
+              const schemaComplete = presentTargetValues.length === expectedEnumValues.length && columnPresent
+              const schemaPartiallyChanged = presentTargetValues.length > 0 || columnPresent
+
+              if (mode === 'preflight') {
+                if (pending.length === 0 && applied.has(expected) && schemaComplete) {
+                  appendOutput('false')
+                  appendSummary('Approved migration already applied; schema verified.')
+                  console.log('Migration preflight passed; approved schema is already present.')
+                  return
+                }
+                if (pending.length !== 1 || pending[0] !== expected || schemaPartiallyChanged) {
+                  throw new Error()
+                }
+                appendOutput('true')
+                appendSummary('Only the approved migration is pending; pre-migration schema is clean.')
+                console.log('Migration preflight passed; exactly the approved migration is pending.')
+                return
+              }
+
+              if (mode !== 'verify' || pending.length !== 0 || !applied.has(expected) || !schemaComplete) {
+                throw new Error()
+              }
+              appendSummary('Approved migration recorded and schema additions verified.')
+              console.log('Post-migration verification passed.')
+            } finally {
+              await prisma.$disconnect()
+            }
+          }
+
+          run(process.argv[2]).catch(() => {
+            console.error('Migration verification failed; database details are withheld.')
+            process.exitCode = 1
+          })
+          NODE
+
+      - name: Verify production migration state
+        id: preflight
+        working-directory: apps/api
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: node "$RUNNER_TEMP/mcube-migration-guard.cjs" preflight
+
+      - name: Apply the sole approved migration
+        if: steps.preflight.outputs.apply_migration == 'true'
+        working-directory: apps/api
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          log_path="$RUNNER_TEMP/mcube-migrate-${GITHUB_RUN_ID}.log"
+          if npx prisma migrate deploy --schema prisma/schema.prisma > "$log_path" 2>&1; then
+            echo "Migration command completed; output is withheld."
+          else
+            status=$?
+            echo "::error::Migration command failed with exit status $status; output is withheld."
+            exit "$status"
+          fi
+
+      - name: Verify production migration
+        if: always() && steps.preflight.outcome == 'success'
+        working-directory: apps/api
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: node "$RUNNER_TEMP/mcube-migration-guard.cjs" verify
+
+      - name: Remove temporary migration data
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/mcube-migration-guard.cjs" "$RUNNER_TEMP/mcube-migrate-${GITHUB_RUN_ID}.log"
+
   seed:
-    if: github.ref == 'refs/heads/main' && inputs.approve_seed
+    needs: validate
+    if: github.ref == 'refs/heads/main' && needs.validate.result == 'success' && inputs.approve_seed
     runs-on: ubuntu-latest
     environment: MCUBE-Seed
     timeout-minutes: 20
