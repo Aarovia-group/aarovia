@@ -44,12 +44,12 @@ jobs:
     timeout-minutes: 20
     env:
       EXPECTED_MIGRATION: 20261201000000_add_lead_sources_followup_reminders
-      APPROVED_SOURCE_SHA: 3a8d28326475e886da8c4307c18c43f2a7fa3374
+      APPROVED_SOURCE_SHA: ce0f85e70d22c292cb83e46dd5d320d44971e6cd
     steps:
       - name: Check out approved migration source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 3a8d28326475e886da8c4307c18c43f2a7fa3374
+          ref: ce0f85e70d22c292cb83e46dd5d320d44971e6cd
           persist-credentials: false
 
       - name: Verify approved source revision
@@ -82,6 +82,7 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/mcube-migration-guard.cjs" <<'NODE'
           const fs = require('node:fs')
+          const crypto = require('node:crypto')
           const { PrismaClient } = require(require.resolve('@prisma/client', { paths: [process.cwd()] }))
 
           const expected = process.env.EXPECTED_MIGRATION
@@ -110,11 +111,20 @@ jobs:
             const prisma = new PrismaClient()
             try {
               if (!migrations.includes(expected)) stop('approved-migration-not-found')
+              const migrationChecksums = new Map()
+              for (const migration of migrations) {
+                const migrationFile = `${migrationsPath}/${migration}/migration.sql`
+                if (!fs.existsSync(migrationFile)) stop('migration-file-not-found')
+                migrationChecksums.set(
+                  migration,
+                  crypto.createHash('sha256').update(fs.readFileSync(migrationFile)).digest('hex'),
+                )
+              }
               const table = await prisma.$queryRaw`SELECT to_regclass('"_prisma_migrations"')::text AS name`
               if (!table[0]?.name) stop('migration-history-table-not-found')
 
               const rows = await prisma.$queryRaw`
-                SELECT migration_name, finished_at, rolled_back_at
+                SELECT migration_name, checksum, finished_at, rolled_back_at
                 FROM "_prisma_migrations"
               `
               const unrecognizedMigrations = [...new Set(
@@ -130,6 +140,20 @@ jobs:
                 )
                 console.error(`Unrecognized migration records (${safeNames.length}): ${safeNames.join(', ')}`)
                 stop('unrecognized-migration-record')
+              }
+              const checksumMismatches = [...new Set(
+                rows
+                  .filter((row) => row.finished_at && migrationChecksums.get(row.migration_name) !== row.checksum)
+                  .map((row) => row.migration_name),
+              )]
+              if (checksumMismatches.length > 0) {
+                const safeNames = checksumMismatches.map((name) =>
+                  typeof name === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(name)
+                    ? name
+                    : '[nonstandard-name]',
+                )
+                console.error(`Migration checksum mismatch (${safeNames.length}): ${safeNames.join(', ')}`)
+                stop('migration-checksum-mismatch')
               }
               if (rows.some((row) => !row.finished_at && !row.rolled_back_at)) stop('unfinished-migration-record')
               if (rows.some((row) => row.rolled_back_at)) stop('rolled-back-migration-record')
