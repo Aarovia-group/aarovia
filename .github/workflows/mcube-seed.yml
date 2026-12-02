@@ -100,20 +100,26 @@ jobs:
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `- ${message}\n`)
           }
 
+          const stop = (code) => {
+            const error = new Error()
+            error.safeCode = code
+            throw error
+          }
+
           const run = async (mode) => {
             const prisma = new PrismaClient()
             try {
-              if (!migrations.includes(expected)) throw new Error()
+              if (!migrations.includes(expected)) stop('approved-migration-not-found')
               const table = await prisma.$queryRaw`SELECT to_regclass('"_prisma_migrations"')::text AS name`
-              if (!table[0]?.name) throw new Error()
+              if (!table[0]?.name) stop('migration-history-table-not-found')
 
               const rows = await prisma.$queryRaw`
                 SELECT migration_name, finished_at, rolled_back_at
                 FROM "_prisma_migrations"
               `
-              if (rows.some((row) => !migrations.includes(row.migration_name))) throw new Error()
-              if (rows.some((row) => !row.finished_at && !row.rolled_back_at)) throw new Error()
-              if (rows.some((row) => row.rolled_back_at)) throw new Error()
+              if (rows.some((row) => !migrations.includes(row.migration_name))) stop('unrecognized-migration-record')
+              if (rows.some((row) => !row.finished_at && !row.rolled_back_at)) stop('unfinished-migration-record')
+              if (rows.some((row) => row.rolled_back_at)) stop('rolled-back-migration-record')
 
               const applied = new Set(
                 rows.filter((row) => row.finished_at).map((row) => row.migration_name),
@@ -146,18 +152,20 @@ jobs:
                   console.log('Migration preflight passed; approved schema is already present.')
                   return
                 }
-                if (pending.length !== 1 || pending[0] !== expected || schemaPartiallyChanged) {
-                  throw new Error()
-                }
+                if (pending.length !== 1) stop('unexpected-pending-migration-count')
+                if (pending[0] !== expected) stop('different-migration-pending')
+                if (schemaPartiallyChanged) stop('partial-target-schema-present')
+                if (applied.has(expected)) stop('migration-history-schema-mismatch')
                 appendOutput('true')
                 appendSummary('Only the approved migration is pending; pre-migration schema is clean.')
                 console.log('Migration preflight passed; exactly the approved migration is pending.')
                 return
               }
 
-              if (mode !== 'verify' || pending.length !== 0 || !applied.has(expected) || !schemaComplete) {
-                throw new Error()
-              }
+              if (mode !== 'verify') stop('invalid-verification-mode')
+              if (pending.length !== 0) stop('migrations-remain-pending')
+              if (!applied.has(expected)) stop('approved-migration-not-recorded')
+              if (!schemaComplete) stop('target-schema-verification-failed')
               appendSummary('Approved migration recorded and schema additions verified.')
               console.log('Post-migration verification passed.')
             } finally {
@@ -165,8 +173,11 @@ jobs:
             }
           }
 
-          run(process.argv[2]).catch(() => {
-            console.error('Migration verification failed; database details are withheld.')
+          run(process.argv[2]).catch((error) => {
+            const safeCode = /^[a-z0-9-]+$/.test(error?.safeCode || '')
+              ? error.safeCode
+              : 'database-query-error'
+            console.error(`Migration verification failed (${safeCode}); database details are withheld.`)
             process.exitCode = 1
           })
           NODE
