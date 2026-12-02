@@ -44,6 +44,9 @@ enum LeadSource {
   META_ADS
   GOOGLE_ADS
   ACRES_99
+  CHANNEL_PARTNER
+  HOARDING
+  WOODEN_BOARDS
   WEBSITE
   DIRECT_CALL
   WALK_IN
@@ -194,6 +197,7 @@ model Lead {
   tags             String[]
   score            Int         @default(0)
   nextFollowupDate DateTime?
+  followupReminderSentAt DateTime?
   isActive         Boolean     @default(true)
   isDuplicate      Boolean     @default(false)
   createdAt        DateTime    @default(now())

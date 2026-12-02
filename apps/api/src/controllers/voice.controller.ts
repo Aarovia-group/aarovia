@@ -296,13 +296,20 @@ const processIncomingCallback = async (
       }
       const matchingLeads = await transaction.lead.findMany({
         where: { isActive: true, mobile: { endsWith: callerNumber }, projectId, assignedToId: agent?.id || null },
-        select: { id: true, name: true, mobile: true, projectId: true, assignedToId: true },
+        select: {
+          id: true,
+          name: true,
+          mobile: true,
+          projectId: true,
+          assignedToId: true,
+          nextFollowupDate: true,
+        },
       })
       const leadPlan = planIncomingLead(matchingLeads, callerNumber, projectId, agent?.id || null)
       let lead = leadPlan.action === 'reuse' ? leadPlan.lead : undefined
       let wasNewLead = false
       const missed = isMissedIncomingCall(callStatus)
-      const followupToday = getIncomingFollowupDate(callStatus)
+      const followupToday = missed ? getIncomingFollowupDate(callStatus) : null
 
       if (!lead) {
         lead = await transaction.lead.create({
@@ -318,7 +325,14 @@ const processIncomingCallback = async (
             assignedToId: agent?.id,
             createdById: agent?.id,
           },
-          select: { id: true, name: true, mobile: true, projectId: true, assignedToId: true },
+          select: {
+            id: true,
+            name: true,
+            mobile: true,
+            projectId: true,
+            assignedToId: true,
+            nextFollowupDate: true,
+          },
         })
         wasNewLead = true
         await transaction.activity.create({
@@ -330,12 +344,18 @@ const processIncomingCallback = async (
             metadata: inboundActivityDetails,
           },
         })
-      } else if (missed) {
+      } else if (missed && followupToday) {
+        const followupDateChanged = lead.nextFollowupDate?.getTime() !== followupToday.getTime()
         await transaction.lead.update({
           where: { id: lead.id },
-          data: { nextFollowupDate: followupToday },
+          data: {
+            nextFollowupDate: followupToday,
+            ...(followupDateChanged ? { followupReminderSentAt: null } : {}),
+          },
         })
       }
+
+      if (!lead) throw new Error('Incoming call lead could not be resolved')
 
       await transaction.callLog.create({
         data: {

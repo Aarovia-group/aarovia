@@ -1,9 +1,10 @@
 import { Request, Response } from 'express'
-import { LeadSource, LeadStatus, PropertyType } from '@prisma/client'
+import { LeadSource, LeadStatus, PropertyType, Prisma } from '@prisma/client'
 import prisma from '../utils/prisma'
 import { AuthRequest } from '../middleware/auth.middleware'
 import { notifyManagersOfNewLeads } from '../services/notification.service'
 import { assignProjectLeadRoundRobin } from '../services/project-lead-routing'
+import { findActiveLeadDuplicate, markLeadAsDuplicate, normalizeLeadMobile } from '../services/lead-duplicate.service'
 
 export const getLeads = async (req: AuthRequest, res: Response) => {
   try {
@@ -129,41 +130,58 @@ export const createLead = async (req: AuthRequest, res: Response) => {
     const { name, mobile, email, budget, city, source, status, propertyType,
       projectId, assignedToId, remarks, tags, nextFollowupDate } = req.body
 
-    // Duplicate detection
-    const duplicate = await prisma.lead.findFirst({
-      where: { mobile, isActive: true },
-    })
+    const normalizedMobile = normalizeLeadMobile(String(mobile || ''))
+    const parsedFollowupDate = nextFollowupDate ? new Date(nextFollowupDate) : null
+    if (parsedFollowupDate && Number.isNaN(parsedFollowupDate.getTime())) {
+      return res.status(400).json({ success: false, message: 'A valid follow-up date is required' })
+    }
 
-    const lead = await prisma.$transaction(async transaction => {
+    const result = await prisma.$transaction(async transaction => {
+      const duplicate = await findActiveLeadDuplicate(transaction, normalizedMobile)
+      if (duplicate) {
+        return {
+          duplicate: true,
+          lead: await markLeadAsDuplicate(transaction, duplicate.id, String(source || 'WEBSITE'), req.user?.id),
+        }
+      }
+
       const roundRobinAssignedToId = assignedToId
         ? null
         : await assignProjectLeadRoundRobin(transaction, projectId)
-      return transaction.lead.create({
+      const lead = await transaction.lead.create({
         data: {
-          name, mobile, email, budget: budget ? parseFloat(budget) : null,
+          name, mobile: normalizedMobile, email, budget: budget ? parseFloat(budget) : null,
           city, source, status: status || 'NEW', propertyType,
           projectId, assignedToId: assignedToId || roundRobinAssignedToId || req.user?.id,
           createdById: req.user?.id, remarks, tags: tags || [],
-          nextFollowupDate: nextFollowupDate ? new Date(nextFollowupDate) : null,
-          isDuplicate: !!duplicate,
+          nextFollowupDate: parsedFollowupDate,
         },
         include: {
           assignedTo: { select: { id: true, name: true } },
           project: { select: { id: true, name: true } },
         },
       })
+      await transaction.activity.create({
+        data: {
+          leadId: lead.id, userId: req.user?.id,
+          type: 'LEAD_CREATED', description: `Lead created by ${req.user?.name}`,
+        },
+      })
+      return { duplicate: false, lead }
     })
 
-    // Log activity
-    await prisma.activity.create({
-      data: {
-        leadId: lead.id, userId: req.user?.id,
-        type: 'LEAD_CREATED', description: `Lead created by ${req.user?.name}`,
-      },
-    })
-    await notifyManagersOfNewLeads([{ id: lead.id, name: lead.name, mobile: lead.mobile, source: lead.source }])
+    if (result.duplicate) {
+      return res.json({
+        success: true,
+        duplicate: true,
+        message: 'Duplicate lead identified. The existing lead was marked as Duplicate; no new lead was created.',
+        data: result.lead,
+      })
+    }
 
-    res.status(201).json({ success: true, message: 'Lead created successfully', data: lead })
+    await notifyManagersOfNewLeads([{ id: result.lead.id, name: result.lead.name, mobile: result.lead.mobile, source: result.lead.source }])
+
+    res.status(201).json({ success: true, message: 'Lead created successfully', data: result.lead })
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to create lead', error })
   }
@@ -173,10 +191,20 @@ export const updateLead = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params
     const updateData = { ...req.body }
-    if (updateData.budget) updateData.budget = parseFloat(updateData.budget)
-    if (updateData.nextFollowupDate) updateData.nextFollowupDate = new Date(updateData.nextFollowupDate)
-
     const oldLead = await prisma.lead.findUnique({ where: { id } })
+    if (updateData.budget) updateData.budget = parseFloat(updateData.budget)
+    if (Object.prototype.hasOwnProperty.call(updateData, 'nextFollowupDate')) {
+      updateData.nextFollowupDate = updateData.nextFollowupDate
+        ? new Date(updateData.nextFollowupDate)
+        : null
+      if (updateData.nextFollowupDate && Number.isNaN(updateData.nextFollowupDate.getTime())) {
+        return res.status(400).json({ success: false, message: 'A valid follow-up date is required' })
+      }
+      const oldDate = oldLead?.nextFollowupDate?.getTime() ?? null
+      const newDate = updateData.nextFollowupDate?.getTime() ?? null
+      if (oldDate !== newDate) updateData.followupReminderSentAt = null
+    }
+    if (updateData.mobile) updateData.mobile = normalizeLeadMobile(String(updateData.mobile))
     let assignedUserName = ''
     if (updateData.assignedToId !== undefined && updateData.assignedToId !== oldLead?.assignedToId) {
       if (updateData.assignedToId) {
@@ -271,13 +299,28 @@ export const activateLead = async (req: AuthRequest, res: Response) => {
 export const updateLeadStatus = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params
-    const { status, remarks } = req.body
+    const { status, remarks, nextFollowupDate } = req.body
     const validStatuses = ['NEW', 'FOLLOWUP', 'INTERESTED', 'QUALIFIED', 'SITE_VISIT_FIXED', 'SITE_VISIT_DONE', 'OPPORTUNITY', 'OPPORTUNITY_FOLLOW', 'OPPORTUNITY_INTERESTED', 'OPPORTUNITY_NOT_INTERESTED', 'OPPORTUNITY_CLOSED', 'BOOKED']
     if (!validStatuses.includes(status)) return res.status(400).json({ success: false, message: 'A valid lead status is required' })
 
+    const oldLead = await prisma.lead.findUnique({ where: { id }, select: { nextFollowupDate: true } })
+    if (!oldLead) return res.status(404).json({ success: false, message: 'Lead not found' })
+    const hasFollowupUpdate = Object.prototype.hasOwnProperty.call(req.body, 'nextFollowupDate')
+    const parsedFollowupDate = nextFollowupDate ? new Date(nextFollowupDate) : null
+    if (parsedFollowupDate && Number.isNaN(parsedFollowupDate.getTime())) {
+      return res.status(400).json({ success: false, message: 'A valid follow-up date is required' })
+    }
+    const data: Prisma.LeadUpdateInput = { status: status as LeadStatus, remarks }
+    if (hasFollowupUpdate) {
+      data.nextFollowupDate = parsedFollowupDate
+      if (oldLead.nextFollowupDate?.getTime() !== parsedFollowupDate?.getTime()) {
+        data.followupReminderSentAt = null
+      }
+    }
+
     const lead = await prisma.lead.update({
       where: { id },
-      data: { status, remarks },
+      data,
     })
 
     await prisma.activity.create({
@@ -285,7 +328,11 @@ export const updateLeadStatus = async (req: AuthRequest, res: Response) => {
         leadId: id, userId: req.user?.id,
         type: 'STATUS_CHANGED',
         description: `Status updated to ${status}${remarks ? ': ' + remarks : ''}`,
-        metadata: { status, remarks },
+        metadata: {
+          status,
+          remarks,
+          ...(hasFollowupUpdate ? { nextFollowupDate: parsedFollowupDate?.toISOString() || null } : {}),
+        },
       },
     })
 
@@ -746,13 +793,20 @@ export const bulkImportLeads = async (req: AuthRequest, res: Response) => {
       }
 
       try {
-        const duplicate = await prisma.lead.findFirst({ where: { mobile, isActive: true } })
-        const createdLead = await prisma.$transaction(async transaction => {
+        const importResult = await prisma.$transaction(async transaction => {
+          const duplicate = await findActiveLeadDuplicate(transaction, mobile)
+          if (duplicate) {
+            return {
+              duplicate: true,
+              lead: await markLeadAsDuplicate(transaction, duplicate.id, source, req.user?.id),
+            }
+          }
+
           const projectId = typeof leadData.projectId === 'string' && leadData.projectId ? leadData.projectId : null
           const roundRobinAssignedToId = leadData.assignedToId
             ? null
             : await assignProjectLeadRoundRobin(transaction, projectId)
-          return transaction.lead.create({
+          const createdLead = await transaction.lead.create({
             data: {
               name,
               mobile,
@@ -769,13 +823,25 @@ export const bulkImportLeads = async (req: AuthRequest, res: Response) => {
                 ? leadData.assignedToId
                 : roundRobinAssignedToId || req.user?.id,
               createdById: req.user?.id,
-              isDuplicate: !!duplicate,
             },
             select: { id: true, name: true, mobile: true, source: true },
           })
+          await transaction.activity.create({
+            data: {
+              leadId: createdLead.id,
+              userId: req.user?.id,
+              type: 'LEAD_CREATED',
+              description: `Lead imported by ${req.user?.name}`,
+            },
+          })
+          return { duplicate: false, lead: createdLead }
         })
-        createdLeadsForNotification.push(createdLead)
-        duplicate ? results.duplicates++ : results.created++
+        if (importResult.duplicate) {
+          results.duplicates++
+        } else {
+          createdLeadsForNotification.push(importResult.lead)
+          results.created++
+        }
       } catch {
         results.errors++
         results.rowErrors.push({ row: index + 2, message: 'Could not save lead; verify its values and check for duplicates' })

@@ -3,6 +3,7 @@ import { z } from 'zod'
 import prisma from '../utils/prisma'
 import { notifyManagersOfNewLeads } from '../services/notification.service'
 import { assignProjectLeadRoundRobin } from '../services/project-lead-routing'
+import { findActiveLeadDuplicate, markLeadAsDuplicate } from '../services/lead-duplicate.service'
 
 const leadCaptureSchema = z.object({
   fullName: z.string().trim().min(2).max(120),
@@ -83,12 +84,15 @@ export const captureWebsiteLead = async (req: Request, res: Response) => {
       return res.status(503).json({ success: false, message: 'Lead capture is temporarily unavailable.' })
     }
 
-    const duplicate = await prisma.lead.findFirst({
-      where: { mobile, isActive: true },
-      select: { id: true },
-    })
+    const result = await prisma.$transaction(async (transaction) => {
+      const duplicate = await findActiveLeadDuplicate(transaction, mobile)
+      if (duplicate) {
+        return {
+          duplicate: true,
+          lead: await markLeadAsDuplicate(transaction, duplicate.id, 'WEBSITE'),
+        }
+      }
 
-    const lead = await prisma.$transaction(async (transaction) => {
       const assignedToId = await assignProjectLeadRoundRobin(transaction, project.id)
       const createdLead = await transaction.lead.create({
         data: {
@@ -99,7 +103,6 @@ export const captureWebsiteLead = async (req: Request, res: Response) => {
           status: 'NEW',
           projectId: project.id,
           assignedToId,
-          isDuplicate: Boolean(duplicate),
           remarks: 'Callback request submitted from www.hararassai.aaroviagroup.com',
         },
         select: { id: true },
@@ -114,14 +117,21 @@ export const captureWebsiteLead = async (req: Request, res: Response) => {
         },
       })
 
-      return createdLead
+      return { duplicate: false, lead: createdLead }
     })
 
-    await notifyManagersOfNewLeads([{ id: lead.id, name: parsed.data.fullName, mobile, source: 'WEBSITE' }])
-    return res.status(201).json({
+    if (!result.duplicate) {
+      await notifyManagersOfNewLeads([{
+        id: result.lead.id,
+        name: parsed.data.fullName,
+        mobile,
+        source: 'WEBSITE',
+      }])
+    }
+    return res.status(result.duplicate ? 200 : 201).json({
       success: true,
       message: 'Thank you! We will get in touch with you shortly.',
-      data: { id: lead.id },
+      data: { id: result.lead.id, duplicate: result.duplicate },
     })
   } catch (error) {
     console.error('[Public Lead] Failed to capture website lead', error)
@@ -155,11 +165,15 @@ export const captureAaroviaContactLead = async (req: Request, res: Response) => 
       return res.status(503).json({ success: false, message: 'Lead capture is temporarily unavailable.' })
     }
 
-    const duplicate = await prisma.lead.findFirst({
-      where: { mobile, isActive: true },
-      select: { id: true },
-    })
-    const lead = await prisma.$transaction(async transaction => {
+    const result = await prisma.$transaction(async transaction => {
+      const duplicate = await findActiveLeadDuplicate(transaction, mobile)
+      if (duplicate) {
+        return {
+          duplicate: true,
+          lead: await markLeadAsDuplicate(transaction, duplicate.id, 'WEBSITE'),
+        }
+      }
+
       const assignedToId = await assignProjectLeadRoundRobin(transaction, project.id)
       const createdLead = await transaction.lead.create({
         data: {
@@ -170,7 +184,6 @@ export const captureAaroviaContactLead = async (req: Request, res: Response) => 
           status: 'NEW',
           projectId: project.id,
           assignedToId,
-          isDuplicate: Boolean(duplicate),
           remarks: parsed.data.remarks || 'Contact request submitted from www.aaroviagroup.com',
         },
         select: { id: true },
@@ -190,20 +203,22 @@ export const captureAaroviaContactLead = async (req: Request, res: Response) => 
           },
         },
       })
-      return createdLead
+      return { duplicate: false, lead: createdLead }
     })
 
-    await notifyManagersOfNewLeads([{
-      id: lead.id,
-      name: parsed.data.name,
-      mobile,
-      source: 'WEBSITE',
-    }])
+    if (!result.duplicate) {
+      await notifyManagersOfNewLeads([{
+        id: result.lead.id,
+        name: parsed.data.name,
+        mobile,
+        source: 'WEBSITE',
+      }])
+    }
 
-    return res.status(201).json({
+    return res.status(result.duplicate ? 200 : 201).json({
       success: true,
       message: 'Thank you! Your enquiry was received. Our team will contact you shortly.',
-      data: { id: lead.id },
+      data: { id: result.lead.id, duplicate: result.duplicate },
     })
   } catch (error) {
     console.error('[Aarovia Contact Lead] Failed to capture contact form lead', error)

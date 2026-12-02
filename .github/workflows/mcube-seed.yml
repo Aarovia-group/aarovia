@@ -1,10 +1,10 @@
-name: MCUBE additive seed
+name: MCUBE routing seed verification
 
 on:
   workflow_dispatch:
     inputs:
       approve_seed:
-        description: Confirm the approved feature branch and production seed
+        description: Confirm the approved production routing and seed run
         required: true
         type: boolean
         default: false
@@ -24,21 +24,22 @@ jobs:
     timeout-minutes: 20
     env:
       EXPECTED_ROUTES_JSON: '[{"did":"9071130146","project":"Veda Vilasa","channel":"DIGITAL","agent":"Chirag","outgoingDid":"8071439584"},{"did":"9071130169","project":"Quiet Estate","channel":"DIGITAL","agent":"Santhosh","outgoingDid":"8071439584"}]'
+      EXPECTED_ROUTING_UPDATES_JSON: '[{"did":"9071126875","agent":"Vinod"},{"did":"9071126947","agent":"Vinod"},{"did":"9071127154","agent":"Vinod"},{"did":"9071127168","agent":"Vinod"}]'
       EXPECTED_PHONE: '+919187980591'
       EXPECTED_OUTBOUND_DEFAULT: '9187980591'
     steps:
-      - name: Check out approved feature branch
+      - name: Check out approved workflow revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: feature/aarovia-contact-payload-fix
           persist-credentials: false
 
-      - name: Verify additive-only seed support
+      - name: Verify approved seed scope
         shell: bash
         run: |
           node <<'NODE'
           const fs = require('node:fs')
           const routes = JSON.parse(process.env.EXPECTED_ROUTES_JSON)
+          const updates = JSON.parse(process.env.EXPECTED_ROUTING_UPDATES_JSON)
           const seed = fs.readFileSync('apps/api/prisma/seed-mcube-incoming-dids.ts', 'utf8')
           const routing = fs.readFileSync('apps/api/src/services/incoming-call-routing.ts', 'utf8')
           const additiveMatch = seed.match(/const ADDITIVE_DIDS = \[([^\]]*)\]/)
@@ -50,18 +51,36 @@ jobs:
             const definition = `{ did: '${route.did}', projects: ['${route.project}'], channel: '${route.channel}', agents: ['${route.agent}'], outgoingDid: '${route.outgoingDid}' }`
             return seed.includes(definition)
           })
+          const updateMatch = seed.match(/const APPROVED_ROUTING_UPDATE_DIDS = \[([^\]]*)\]/)
+          const configuredUpdates = updateMatch
+            ? [...updateMatch[1].matchAll(/'([^']+)'/g)].map((match) => match[1]).sort()
+            : []
+          const expectedUpdates = updates.map((route) => route.did).sort()
+          const updateDefinitionsMatch = updates.every((route) => {
+            const line = seed.split(/\r?\n/).find((candidate) => candidate.includes(`{ did: '${route.did}',`))
+            return line && line.includes(`agents: ['${route.agent}']`)
+          })
+          const defaultRoutes = routing.split('export const DEFAULT_OUTGOING_DID_ROUTES')[0]
+          const fallbackRoutesMatch = updates.every((route) => {
+            const line = defaultRoutes.split(/\r?\n/).find((candidate) => candidate.includes(`incomingNumber: '${route.did}'`))
+            return line && line.includes("agentName: 'vinod'")
+          })
           const checks = [
             seed.includes("process.argv.includes('--new-only')"),
+            seed.includes("process.argv.includes('--approved-routing-only')"),
             JSON.stringify(configuredDids) === JSON.stringify(expectedDids),
+            JSON.stringify(configuredUpdates) === JSON.stringify(expectedUpdates),
             routeDefinitionsMatch,
+            updateDefinitionsMatch,
+            fallbackRoutesMatch,
             seed.includes(`data: { phone: '${process.env.EXPECTED_PHONE}' }`),
             routing.includes(`santhosh: '${process.env.EXPECTED_OUTBOUND_DEFAULT}'`),
           ]
           if (checks.some((check) => !check)) {
-            console.error('Additive-only source preflight failed; expected values are withheld.')
+            console.error('Approved-scope source preflight failed; expected values are withheld.')
             process.exit(1)
           }
-          console.log('Additive-only source preflight passed; values are withheld.')
+          console.log('Approved-scope source preflight passed; values are withheld.')
           NODE
 
       - name: Set up Node.js
@@ -92,6 +111,7 @@ jobs:
 
           const normalizeName = (value) => value.trim().replace(/\s+/g, ' ').toLowerCase()
           const expectedRoutes = () => JSON.parse(process.env.EXPECTED_ROUTES_JSON)
+          const expectedRoutingUpdates = () => JSON.parse(process.env.EXPECTED_ROUTING_UPDATES_JSON)
           const same = (left, right) => JSON.stringify(left) === JSON.stringify(right)
 
           const canonicalMapping = (mapping) => ({
@@ -159,6 +179,26 @@ jobs:
             })
           }
 
+          const resolveExpectedRoutingUpdates = async () => {
+            const [users, mappings] = await Promise.all([
+              prisma.user.findMany({ where: { isActive: true }, select: { id: true, name: true } }),
+              prisma.incomingCallDid.findMany({
+                where: { did: { in: expectedRoutingUpdates().map((route) => route.did) } },
+                select: { did: true },
+              }),
+            ])
+            const vinods = users.filter((user) => normalizeName(user.name) === 'vinod')
+            const mappingDids = new Set(mappings.map((mapping) => mapping.did))
+            if (vinods.length !== 1 || expectedRoutingUpdates().some((route) => !mappingDids.has(route.did))) {
+              throw new Error('An approved existing DID or active agent was missing or ambiguous.')
+            }
+            return expectedRoutingUpdates().map((route) => ({
+              ...route,
+              agentId: vinods[0].id,
+              agentName: vinods[0].name,
+            }))
+          }
+
           const mappingMatchesExpected = (mapping, expected) => Boolean(mapping)
             && mapping.did === expected.did
             && mapping.projectId === expected.projectId
@@ -172,22 +212,34 @@ jobs:
               agentName: expected.agentName,
             }])
 
+          const mappingMatchesRoutingUpdate = (mapping, expected) => Boolean(mapping)
+            && mapping.did === expected.did
+            && same(mapping.agentAssignments, [{
+              position: 0,
+              userId: expected.agentId,
+              agentName: expected.agentName,
+            }])
+
           const appendReport = (lines) => {
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`)
           }
 
           const capture = async () => {
-            const [mappings, santhoshPhone, targets] = await Promise.all([
+            const [mappings, santhoshPhone, targets, routingUpdates] = await Promise.all([
               readMappings(),
               readSanthoshPhone(),
               resolveExpectedRoutes(),
+              resolveExpectedRoutingUpdates(),
             ])
             if (!mappings.length) throw new Error('No existing DID mappings were found in the baseline.')
             const byDid = new Map(mappings.map((mapping) => [mapping.did, mapping]))
             if (targets.some((target) => byDid.has(target.did) && !mappingMatchesExpected(byDid.get(target.did), target))) {
               throw new Error('An approved target DID already exists with an unexpected mapping.')
             }
-            const snapshot = { mappings, santhoshPhone, targets }
+            if (routingUpdates.some((target) => !byDid.has(target.did))) {
+              throw new Error('An approved existing DID mapping was not present in the baseline.')
+            }
+            const snapshot = { mappings, santhoshPhone, targets, routingUpdates }
             fs.writeFileSync(process.env.SNAPSHOT_PATH, JSON.stringify(snapshot), { mode: 0o600 })
             fs.chmodSync(process.env.SNAPSHOT_PATH, 0o600)
             console.log(`Read-only baseline captured for ${mappings.length} DID mappings; values are withheld.`)
@@ -199,26 +251,38 @@ jobs:
             const beforeByDid = new Map(baseline.mappings.map((mapping) => [mapping.did, mapping]))
             const afterByDid = new Map(mappings.map((mapping) => [mapping.did, mapping]))
             const allowedDids = new Set(baseline.targets.map((target) => target.did))
-            const existingUnchanged = baseline.mappings.every((before) => same(before, afterByDid.get(before.did)))
+            const approvedUpdates = new Map(baseline.routingUpdates.map((target) => [target.did, target]))
+            const existingUnchanged = baseline.mappings.every((before) => {
+              const after = afterByDid.get(before.did)
+              const approvedUpdate = approvedUpdates.get(before.did)
+              if (!approvedUpdate) return same(before, after)
+              if (!after || !mappingMatchesRoutingUpdate(after, approvedUpdate)) return false
+              const { agentAssignments: beforeAssignments, ...beforeFields } = before
+              const { agentAssignments: afterAssignments, ...afterFields } = after
+              return same(beforeFields, afterFields) && Array.isArray(beforeAssignments) && Array.isArray(afterAssignments)
+            })
             const onlyApprovedAdds = mappings.every((after) => beforeByDid.has(after.did) || allowedDids.has(after.did))
             const targetResults = baseline.targets.map((target) => mappingMatchesExpected(afterByDid.get(target.did), target))
+            const routingUpdateResults = baseline.routingUpdates.map((target) => mappingMatchesRoutingUpdate(afterByDid.get(target.did), target))
             const phoneMatches = santhoshPhone === process.env.EXPECTED_PHONE
             const routing = fs.readFileSync('src/services/incoming-call-routing.ts', 'utf8')
             const outboundDefaultMatches = routing.includes(`santhosh: '${process.env.EXPECTED_OUTBOUND_DEFAULT}'`)
-            const seedSucceeded = process.env.SEED_OUTCOME === 'success'
+            const seedSucceeded = process.env.SEED_OUTCOME === 'true'
             const checks = [
-              ['Seed command completed', seedSucceeded],
-              [`All ${baseline.mappings.length} pre-existing DID mappings and assignments unchanged`, existingUnchanged],
+              ['Approved seed and routing commands completed', seedSucceeded],
+              [`All pre-existing DID fields unchanged outside approved agent-only updates`, existingUnchanged],
               ['No unapproved DID mappings were added', onlyApprovedAdds],
               ['Approved DID mapping A is correct', targetResults[0] === true],
               ['Approved DID mapping B is correct', targetResults[1] === true],
+              ['Approved HRV, Primia, and Verzure assignments are Vinod only', routingUpdateResults.every(Boolean)],
               ['Approved CRM phone correction is correct', phoneMatches],
               ['MCUBE outbound default matches the approved correction', outboundDefaultMatches],
             ]
             const lines = [
-              '## MCUBE additive seed verification',
+              '## MCUBE routing seed verification',
               `- DID mapping row count (before/after): ${baseline.mappings.length}/${mappings.length}`,
-              '- Compared fields: project, channel, active state, outgoing DID, ordered agent assignments.',
+              '- Compared project, channel, active state, outgoing DID, and ordered agent assignments for every DID.',
+              '- Only the four explicitly approved existing agent groups may change; their other mapping fields must remain identical.',
               ...checks.map(([label, passed]) => `- ${label}: **${passed ? 'PASS' : 'FAIL'}**`),
               '- Baseline details and personal data are withheld from the report.',
             ]
@@ -237,7 +301,7 @@ jobs:
             } catch {
               if (mode === 'verify') {
                 appendReport([
-                  '## MCUBE additive seed verification',
+                  '## MCUBE routing seed verification',
                   '- Post-seed verification: **FAIL**',
                   '- Sensitive values and database diagnostics are withheld.',
                 ])
@@ -265,18 +329,35 @@ jobs:
         run: node "$RUNNER_TEMP/mcube-verify.cjs" capture
 
       - name: Run additive-only MCUBE seed
-        id: seed
+        id: seed_additive
         continue-on-error: true
         working-directory: apps/api
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          SEED_LOG_PATH: ${{ runner.temp }}/mcube-seed-${{ github.run_id }}.log
+          SEED_LOG_PATH: ${{ runner.temp }}/mcube-additive-seed-${{ github.run_id }}.log
         run: |
           if npx ts-node prisma/seed-mcube-incoming-dids.ts --new-only > "$SEED_LOG_PATH" 2>&1; then
             echo "Additive seed command completed; command output is withheld."
           else
             status=$?
             echo "::error::Additive seed command failed with exit status $status; command output is withheld."
+            exit "$status"
+          fi
+
+      - name: Apply approved existing DID assignment changes
+        id: seed_routing
+        if: steps.seed_additive.outcome == 'success'
+        continue-on-error: true
+        working-directory: apps/api
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SEED_LOG_PATH: ${{ runner.temp }}/mcube-routing-seed-${{ github.run_id }}.log
+        run: |
+          if npx ts-node prisma/seed-mcube-incoming-dids.ts --approved-routing-only > "$SEED_LOG_PATH" 2>&1; then
+            echo "Approved routing update completed; command output is withheld."
+          else
+            status=$?
+            echo "::error::Approved routing update failed with exit status $status; command output is withheld."
             exit "$status"
           fi
 
@@ -287,14 +368,14 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SNAPSHOT_PATH: ${{ runner.temp }}/mcube-baseline-${{ github.run_id }}.json
-          SEED_OUTCOME: ${{ steps.seed.outcome }}
+          SEED_OUTCOME: ${{ steps.seed_additive.outcome == 'success' && steps.seed_routing.outcome == 'success' }}
         run: node "$RUNNER_TEMP/mcube-verify.cjs" verify
 
       - name: Report blocked verification
         if: always() && steps.baseline.outcome != 'success'
         run: |
           {
-            echo '## MCUBE additive seed verification'
+            echo '## MCUBE routing seed verification'
             echo '- Pre-seed checks did not complete; seed was not run and no production write was attempted.'
             echo '- Sensitive values and database diagnostics are withheld.'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -303,5 +384,6 @@ jobs:
         if: always()
         env:
           SNAPSHOT_PATH: ${{ runner.temp }}/mcube-baseline-${{ github.run_id }}.json
-          SEED_LOG_PATH: ${{ runner.temp }}/mcube-seed-${{ github.run_id }}.log
-        run: rm -f -- "$RUNNER_TEMP/mcube-verify.cjs" "$SNAPSHOT_PATH" "$SEED_LOG_PATH"
+          ADDITIVE_SEED_LOG_PATH: ${{ runner.temp }}/mcube-additive-seed-${{ github.run_id }}.log
+          ROUTING_SEED_LOG_PATH: ${{ runner.temp }}/mcube-routing-seed-${{ github.run_id }}.log
+        run: rm -f -- "$RUNNER_TEMP/mcube-verify.cjs" "$SNAPSHOT_PATH" "$ADDITIVE_SEED_LOG_PATH" "$ROUTING_SEED_LOG_PATH"

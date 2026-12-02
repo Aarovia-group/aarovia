@@ -143,34 +143,66 @@ export const sendWhatsAppNotification = async (to: string, message: string) => {
 // ============================================
 // Followup reminder service
 // ============================================
+export const getIndiaCalendarDayRange = (now: Date) => {
+  const date = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now)
+  const start = new Date(`${date}T00:00:00+05:30`)
+  return {
+    date,
+    start,
+    end: new Date(start.getTime() + 24 * 60 * 60 * 1000),
+  }
+}
+
 export const sendFollowupReminders = async () => {
   const now = new Date()
+  const { date, start, end } = getIndiaCalendarDayRange(now)
   const leads = await prisma.lead.findMany({
     where: {
-      nextFollowupDate: { lte: now },
+      nextFollowupDate: { gte: start, lt: end },
       isActive: true,
       status: { notIn: ['BOOKED', 'OPPORTUNITY_CLOSED', 'OPPORTUNITY_NOT_INTERESTED'] },
+      assignedToId: { not: null },
+      followupReminderSentAt: null,
     },
-    include: {
-      assignedTo: { select: { id: true, name: true, email: true, phone: true } },
-    },
+    select: { id: true, name: true, mobile: true, status: true, assignedToId: true },
   })
 
-  const reminders = []
+  let count = 0
   for (const lead of leads) {
-    if (lead.assignedTo) {
-      // In-app notification
-      const notif = await createNotification({
-        userId: lead.assignedTo.id,
-        title: 'Followup Reminder',
-        message: `Followup due for ${lead.name} (${lead.mobile}) — Status: ${lead.status}`,
-        metadata: { leadId: lead.id },
+    const userId = lead.assignedToId
+    if (!userId) continue
+    const sent = await prisma.$transaction(async transaction => {
+      const claimed = await transaction.lead.updateMany({
+        where: {
+          id: lead.id,
+          isActive: true,
+          assignedToId: userId,
+          status: { notIn: ['BOOKED', 'OPPORTUNITY_CLOSED', 'OPPORTUNITY_NOT_INTERESTED'] },
+          nextFollowupDate: { gte: start, lt: end },
+          followupReminderSentAt: null,
+        },
+        data: { followupReminderSentAt: now },
       })
-      reminders.push(notif)
-    }
+      if (!claimed.count) return false
+      await transaction.notification.create({
+        data: {
+          userId,
+          title: 'Follow-up Reminder',
+          message: `Follow-up due today for ${lead.name} (${lead.mobile}) — Status: ${lead.status}`,
+          metadata: { leadId: lead.id, followupDate: date },
+        },
+      })
+      return true
+    })
+    if (sent) count++
   }
 
-  return { count: reminders.length }
+  return { count }
 }
 
 // ============================================

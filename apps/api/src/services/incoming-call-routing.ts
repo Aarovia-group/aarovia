@@ -24,8 +24,8 @@ export const DEFAULT_MCUBE_EXECUTIVE_NUMBERS: Record<string, string> = {
 }
 
 export const DEFAULT_INCOMING_CALL_ROUTES: IncomingCallRoute[] = [
-  { incomingNumber: '9071126875', agentPhone: '9187980598', agentName: 'maruthi' },
-  { incomingNumber: '9071126947', agentPhone: '9187980593', agentName: 'Nithin' },
+  { incomingNumber: '9071126875', agentPhone: '9187980594', agentName: 'vinod' },
+  { incomingNumber: '9071126947', agentPhone: '9187980594', agentName: 'vinod' },
   { incomingNumber: '9071127087', agentPhone: '9187980599', agentName: 'chirag' },
   { incomingNumber: '9071127140', agentPhone: '9187980599', agentName: 'chirag' },
   { incomingNumber: '9071127154', agentPhone: '9187980594', agentName: 'vinod' },
