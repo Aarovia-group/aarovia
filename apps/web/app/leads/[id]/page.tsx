@@ -1,7 +1,7 @@
 'use client'
 
 import { FormEvent, useState } from 'react'
-import { useParams, useRouter } from 'next/navigation'
+import { useParams, useRouter, useSearchParams } from 'next/navigation'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { AppLayout } from '@/components/layout/AppLayout'
 import { Button, Card, CardHeader, CardTitle, CardContent, Badge, Modal } from '@/components/ui/index'
@@ -15,6 +15,7 @@ import { useForm } from 'react-hook-form'
 export default function LeadDetailPage() {
   const { id } = useParams<{ id: string }>()
   const router = useRouter()
+  const searchParams = useSearchParams()
   const queryClient = useQueryClient()
   const [activeTab, setActiveTab] = useState<'activity' | 'calls' | 'notes' | 'quotations' | 'visits'>('activity')
   const [showStatusModal, setShowStatusModal] = useState(false)
@@ -40,6 +41,10 @@ export default function LeadDetailPage() {
   })
 
   const lead = data?.data?.data
+  const requestedReturnTo = searchParams.get('returnTo')
+  const returnTo = requestedReturnTo && /^\/leads(?:[/?]|$)/.test(requestedReturnTo)
+    ? requestedReturnTo
+    : '/leads'
 
   const updateStatusMutation = useMutation({
     mutationFn: (data: any) => leadApi.updateStatus(id, data),
@@ -176,6 +181,7 @@ export default function LeadDetailPage() {
     updateStatusMutation.mutate({
       status: String(form.get('status') || ''),
       remarks: String(form.get('remarks') || ''),
+      nextFollowupDate: String(form.get('nextFollowupDate') || '') || null,
     })
   }
 
@@ -209,7 +215,7 @@ export default function LeadDetailPage() {
       subtitle={`${getSourceLabel(lead.source)} · ${lead.mobile}`}
       actions={
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="ghost" size="sm" icon={<ArrowLeft className="w-3.5 h-3.5" />} onClick={() => router.back()}>Back</Button>
+          <Button variant="ghost" size="sm" icon={<ArrowLeft className="w-3.5 h-3.5" />} onClick={() => router.push(returnTo)}>Back</Button>
           <button id="lead-call-client" type="button" onClick={toggleVoiceCall} disabled={isCalling} className="inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md bg-green-600 px-3 py-1.5 text-xs font-medium !text-white transition-colors hover:bg-green-500 disabled:cursor-wait disabled:opacity-60">
             <Phone className="w-3.5 h-3.5" />{isCalling ? (voiceCall ? 'Ending...' : 'Connecting...') : voiceCall ? 'End Call' : 'Call Client'}
           </button>
@@ -242,9 +248,13 @@ export default function LeadDetailPage() {
                 </div>
                 <div>
                   <h2 className="font-medium text-white">{lead.name}</h2>
-                  <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${getLeadStatusColor(lead.status)}`}>
-                    {getLeadStatusLabel(lead.status)}
-                  </span>
+                  {lead.isDuplicate ? (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-red-500/15 text-red-400">Duplicate</span>
+                  ) : (
+                    <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${getLeadStatusColor(lead.status)}`}>
+                      {getLeadStatusLabel(lead.status)}
+                    </span>
+                  )}
                 </div>
               </div>
               <div className="space-y-3">
@@ -575,6 +585,15 @@ export default function LeadDetailPage() {
           <div>
             <label className="block text-xs font-medium text-slate-light mb-1.5">Remarks</label>
             <textarea name="remarks" rows={3} placeholder="Add remarks..." className="w-full bg-navy border border-navy-border rounded-lg px-3 py-2 text-sm text-white placeholder:text-slate/40 focus:outline-none focus:ring-1 focus:ring-gold/50 resize-none" />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-light mb-1.5">Next Follow-up Date</label>
+            <input
+              name="nextFollowupDate"
+              type="date"
+              defaultValue={lead.nextFollowupDate ? new Date(lead.nextFollowupDate).toISOString().slice(0, 10) : ''}
+              className="w-full bg-navy border border-navy-border rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-1 focus:ring-gold/50"
+            />
           </div>
           <Button type="submit" loading={updateStatusMutation.isPending} className="w-full">Update Status</Button>
         </form>

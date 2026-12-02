@@ -1,7 +1,8 @@
 'use client'
 
-import { ChangeEvent, useRef, useState } from 'react'
+import { ChangeEvent, Suspense, useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { AppLayout } from '@/components/layout/AppLayout'
 import { Button, Card, Badge, Table, Tr, Td, SearchInput, Select, Pagination, EmptyState, Modal, Input, Textarea, StatCard } from '@/components/ui/index'
 import { emailApi, leadApi, smsApi, whatsappApi } from '@/lib/api'
@@ -14,14 +15,45 @@ import Link from 'next/link'
 import { useForm } from 'react-hook-form'
 import { isValidInternationalPhone, normalizeInternationalPhone } from '@/lib/phone'
 
+const buildLeadListQuery = (filters: {
+  page: number
+  search: string
+  status: string
+  source: string
+  project: string
+  view: 'list' | 'pipeline'
+}) => {
+  const params = new URLSearchParams()
+  if (filters.page > 1) params.set('page', String(filters.page))
+  if (filters.search) params.set('search', filters.search)
+  if (filters.status) params.set('status', filters.status)
+  if (filters.source) params.set('source', filters.source)
+  if (filters.project) params.set('project', filters.project)
+  if (filters.view === 'pipeline') params.set('view', filters.view)
+  return params.toString()
+}
+
 export default function LeadsPage() {
+  return (
+    <Suspense fallback={<AppLayout title="Lead Management"><div className="py-12 text-center text-slate">Loading leads...</div></AppLayout>}>
+      <LeadManagementPage />
+    </Suspense>
+  )
+}
+
+function LeadManagementPage() {
+  const router = useRouter()
+  const searchParams = useSearchParams()
   const queryClient = useQueryClient()
-  const [view, setView] = useState<'list' | 'pipeline'>('list')
-  const [page, setPage] = useState(1)
-  const [search, setSearch] = useState('')
-  const [statusFilter, setStatusFilter] = useState('')
-  const [sourceFilter, setSourceFilter] = useState('')
-  const [projectFilter, setProjectFilter] = useState('')
+  const [view, setView] = useState<'list' | 'pipeline'>(() => searchParams.get('view') === 'pipeline' ? 'pipeline' : 'list')
+  const [page, setPage] = useState(() => {
+    const value = Number.parseInt(searchParams.get('page') || '1', 10)
+    return Number.isSafeInteger(value) && value > 0 ? value : 1
+  })
+  const [search, setSearch] = useState(() => searchParams.get('search') || '')
+  const [statusFilter, setStatusFilter] = useState(() => searchParams.get('status') || '')
+  const [sourceFilter, setSourceFilter] = useState(() => searchParams.get('source') || '')
+  const [projectFilter, setProjectFilter] = useState(() => searchParams.get('project') || '')
   const [showCreate, setShowCreate] = useState(false)
   const [showBulkMessage, setShowBulkMessage] = useState(false)
   const [selectedLeadIds, setSelectedLeadIds] = useState<string[]>([])
@@ -36,6 +68,24 @@ export default function LeadsPage() {
   const [isExporting, setIsExporting] = useState(false)
   const importInputRef = useRef<HTMLInputElement>(null)
   const { isAdmin } = usePermissions()
+  const listQuery = buildLeadListQuery({
+    page,
+    search,
+    status: statusFilter,
+    source: sourceFilter,
+    project: projectFilter,
+    view,
+  })
+  const listReturnTo = `/leads${listQuery ? `?${listQuery}` : ''}`
+
+  useEffect(() => {
+    if (searchParams.toString() !== listQuery) {
+      router.replace(listQuery ? `/leads?${listQuery}` : '/leads', { scroll: false })
+    }
+  }, [listQuery, router, searchParams])
+
+  const leadHref = (leadId: string, edit = false) =>
+    `${edit ? `/leads/${leadId}/edit` : `/leads/${leadId}`}?returnTo=${encodeURIComponent(listReturnTo)}`
 
   const { data, isLoading } = useQuery({
     queryKey: ['leads', page, search, statusFilter, sourceFilter, projectFilter],
@@ -56,10 +106,14 @@ export default function LeadsPage() {
 
   const createMutation = useMutation({
     mutationFn: (data: any) => leadApi.create(data),
-    onSuccess: () => {
+    onSuccess: (response: any) => {
       queryClient.invalidateQueries({ queryKey: ['leads'] })
       setShowCreate(false)
-      toast.success('Lead created successfully')
+      if (response.data?.duplicate) {
+        toast.error(response.data.message || 'Duplicate lead identified; no new lead was created.')
+      } else {
+        toast.success('Lead created successfully')
+      }
     },
     onError: (error: any) => {
       const apiError = error.response?.data
@@ -346,10 +400,10 @@ export default function LeadsPage() {
       const response = await leadApi.exportAll({ search: search || undefined, status: statusFilter || undefined, source: sourceFilter || undefined, projectId: projectFilter || undefined })
       const exportLeads = response.data?.data || []
       if (!exportLeads.length) { toast.error('No leads to export'); return }
-      const headers = ['Name', 'Mobile', 'Email', 'City', 'Budget', 'Source', 'Status', 'Project', 'Assigned To', 'Next Followup', 'Received (date & time)']
+      const headers = ['Name', 'Mobile', 'Email', 'City', 'Budget', 'Source', 'Status', 'Project', 'Assigned To', 'Next Followup', 'Remarks', 'Received (date & time)']
       const rows = exportLeads.map((lead: any) => [
         lead.name, lead.mobile, lead.email, lead.city, lead.budget, lead.source, lead.status,
-        lead.project?.name, lead.assignedTo?.name, lead.nextFollowupDate,
+        lead.project?.name, lead.assignedTo?.name, lead.nextFollowupDate, lead.remarks,
         new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' }).format(new Date(lead.createdAt)).replace(/\b(am|pm)\b/i, period => period.toUpperCase()),
       ].map(value => {
         const text = value == null ? '' : String(value)
@@ -509,7 +563,7 @@ export default function LeadsPage() {
                 {isAdmin && <Td><input type="checkbox" checked={selectedLeadIds.includes(lead.id)} onChange={() => setSelectedLeadIds(current => current.includes(lead.id) ? current.filter(id => id !== lead.id) : [...current, lead.id])} className="h-4 w-4 accent-[#b27a16]" /></Td>}
                 <Td>
                   <div>
-                    <Link href={`/leads/${lead.id}`} className="font-medium text-[#172033] hover:text-gold transition-colors">{lead.name}</Link>
+                    <Link href={leadHref(lead.id)} className="font-medium text-[#172033] hover:text-gold transition-colors">{lead.name}</Link>
                     {lead.email && <p className="text-[10px] text-slate">{lead.email}</p>}
                     {lead.city && <p className="text-[10px] text-slate">{lead.city}</p>}
                   </div>
@@ -530,9 +584,13 @@ export default function LeadsPage() {
                   {new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' }).format(new Date(lead.createdAt)).replace(/\b(am|pm)\b/i, period => period.toUpperCase())}
                 </Td>
                 <Td>
-                  <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${getLeadStatusColor(lead.status)}`}>
-                    {getLeadStatusLabel(lead.status)}
-                  </span>
+                  {lead.isDuplicate ? (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-red-500/15 text-red-400">Duplicate</span>
+                  ) : (
+                    <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${getLeadStatusColor(lead.status)}`}>
+                      {getLeadStatusLabel(lead.status)}
+                    </span>
+                  )}
                 </Td>
                 <Td>
                   {lead.assignedTo ? (
@@ -548,10 +606,10 @@ export default function LeadsPage() {
                 </Td>
                 <Td>
                   <div className="flex items-center gap-1">
-                    <Link href={`/leads/${lead.id}`}>
+                    <Link href={leadHref(lead.id)}>
                       <button className="p-1.5 text-slate hover:text-white hover:bg-navy-light rounded transition-colors"><Eye className="w-3.5 h-3.5" /></button>
                     </Link>
-                    <Link href={`/leads/${lead.id}/edit`}>
+                    <Link href={leadHref(lead.id, true)}>
                       <button className="p-1.5 text-slate hover:text-gold hover:bg-navy-light rounded transition-colors"><Edit2 className="w-3.5 h-3.5" /></button>
                     </Link>
                     <button onClick={() => { if (confirm('Delete this lead?')) deleteMutation.mutate(lead.id) }}
@@ -576,9 +634,10 @@ export default function LeadsPage() {
               </div>
               <div className="space-y-2">
                 {col.leads.map((lead: any) => (
-                  <Link key={lead.id} href={`/leads/${lead.id}`}>
+                  <Link key={lead.id} href={leadHref(lead.id)}>
                     <div className="bg-navy-mid border border-navy-border rounded-lg p-3 hover:border-gold/30 transition-colors cursor-pointer">
                       <p className="text-sm font-medium text-white mb-1">{lead.name}</p>
+                      {lead.isDuplicate && <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-red-500/15 text-red-400">Duplicate</span>}
                       <p className="text-xs text-slate mb-1">{lead.mobile}</p>
                       {lead.budget && <p className="text-xs text-gold font-medium">{formatCurrency(lead.budget)}</p>}
                       <div className="flex items-center justify-between mt-2">

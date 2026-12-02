@@ -6,14 +6,14 @@ import { Phone, MessageSquare, Mail, MapPin, Calendar, User } from 'lucide-react
 import Link from 'next/link'
 
 // ─── Status Badge ─────────────────────────────────────────
-export function LeadStatusBadge({ status, size = 'sm' }: { status: string; size?: 'xs' | 'sm' }) {
+export function LeadStatusBadge({ status, isDuplicate = false, size = 'sm' }: { status: string; isDuplicate?: boolean; size?: 'xs' | 'sm' }) {
   return (
     <span className={cn(
       'inline-flex items-center rounded-full font-medium border',
       size === 'xs' ? 'text-[9px] px-1.5 py-0' : 'text-[10px] px-2 py-0.5',
-      getLeadStatusColor(status)
+      isDuplicate ? 'border-red-500/30 bg-red-500/15 text-red-400' : getLeadStatusColor(status)
     )}>
-      {getLeadStatusLabel(status)}
+      {isDuplicate ? 'Duplicate' : getLeadStatusLabel(status)}
     </span>
   )
 }
@@ -54,7 +54,7 @@ export function LeadCard({ lead, compact = false, onClick }: LeadCardProps) {
     )}>
       <div className="flex items-start justify-between mb-1.5">
         <p className={cn('font-medium text-white truncate', compact ? 'text-xs' : 'text-sm')}>{lead.name}</p>
-        <LeadStatusBadge status={lead.status} size="xs" />
+        <LeadStatusBadge status={lead.status} isDuplicate={lead.isDuplicate} size="xs" />
       </div>
       <div className="flex items-center gap-1 mb-1.5">
         <Phone className="w-3 h-3 text-slate flex-shrink-0" />
@@ -109,7 +109,7 @@ export function LeadRow({ lead }: LeadRowProps) {
         <LeadSourceBadge source={lead.source} />
       </td>
       <td className="py-3 px-3">
-        <LeadStatusBadge status={lead.status} />
+        <LeadStatusBadge status={lead.status} isDuplicate={lead.isDuplicate} />
       </td>
       <td className="py-3 px-3 text-xs text-slate">
         {lead.assignedTo?.name || '—'}

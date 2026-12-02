@@ -3,6 +3,7 @@ import { z } from 'zod'
 import prisma from '../utils/prisma'
 import { notifyManagersOfNewLeads } from '../services/notification.service'
 import { normalizeIndianMobile } from './public-lead.controller'
+import { findActiveLeadDuplicate, markLeadAsDuplicate } from '../services/lead-duplicate.service'
 
 export const quietEstateLeadCaptureSchema = z.object({
   name: z.string().trim().min(2, 'Please enter your name.').max(120, 'Name is too long.'),
@@ -62,12 +63,15 @@ export const captureQuietEstateWebsiteLead = async (req: Request, res: Response)
       })
     }
 
-    const duplicate = await prisma.lead.findFirst({
-      where: { mobile, isActive: true },
-      select: { id: true },
-    })
+    const result = await prisma.$transaction(async transaction => {
+      const duplicate = await findActiveLeadDuplicate(transaction, mobile)
+      if (duplicate) {
+        return {
+          duplicate: true,
+          lead: await markLeadAsDuplicate(transaction, duplicate.id, 'WEBSITE'),
+        }
+      }
 
-    const lead = await prisma.$transaction(async transaction => {
       const createdLead = await transaction.lead.create({
         data: {
           name: parsed.data.name,
@@ -76,7 +80,6 @@ export const captureQuietEstateWebsiteLead = async (req: Request, res: Response)
           source: 'WEBSITE',
           status: 'NEW',
           projectId: project.id,
-          isDuplicate: Boolean(duplicate),
           remarks: 'Website lead submitted from quietestate.aaroviagroup.com (landing-hero form)',
         },
         select: { id: true, name: true, mobile: true, source: true },
@@ -91,14 +94,16 @@ export const captureQuietEstateWebsiteLead = async (req: Request, res: Response)
         },
       })
 
-      return createdLead
+      return { duplicate: false, lead: createdLead }
     })
 
-    await notifyManagersOfNewLeads([
-      { id: lead.id, name: lead.name, mobile: lead.mobile, source: lead.source },
-    ])
+    if (!result.duplicate) {
+      await notifyManagersOfNewLeads([
+        { id: result.lead.id, name: result.lead.name, mobile: result.lead.mobile, source: result.lead.source },
+      ])
+    }
 
-    return res.status(201).json({ success: true })
+    return res.status(result.duplicate ? 200 : 201).json({ success: true, duplicate: result.duplicate })
   } catch (error) {
     console.error(
       '[Quiet Estate Website Lead] Failed to create lead',

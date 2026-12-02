@@ -18,7 +18,11 @@ try {
   assert.equal(chooseProjectLeadAgent([], 0), null)
   assert.equal(
     findIncomingCallRoute(DEFAULT_INCOMING_CALL_ROUTES, ['+91 9071126875'])?.agentName,
-    'maruthi',
+    'vinod',
+  )
+  assert.equal(
+    findIncomingCallRoute(DEFAULT_INCOMING_CALL_ROUTES, ['9071126947'])?.agentName,
+    'vinod',
   )
   assert.equal(
     findIncomingCallRoute(DEFAULT_INCOMING_CALL_ROUTES, ['8071439584', '9071127154'])?.agentName,

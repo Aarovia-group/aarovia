@@ -3,12 +3,12 @@ import { PrismaClient, IncomingCallChannel } from '@prisma/client'
 const prisma = new PrismaClient()
 
 const routes = [
-  { did: '9071126875', projects: ['Hara Rassai Vijayam', 'Hara Vijayam', 'Hara Rassai Vijayam - Digital'], channel: 'DIGITAL', agents: ['Mahesh', 'Maruthi', 'Kalyani', 'Nithin'], outgoingDid: '8071439257' },
-  { did: '9071126947', projects: ['Hara Rassai Vijayam', 'Hara Vijayam', 'Hara Rassai Vijayam - ATL/BTL'], channel: 'ATL_BTL', agents: ['Mahesh', 'Maruthi', 'Kalyani', 'Nithin'], outgoingDid: '8071439583' },
+  { did: '9071126875', projects: ['Hara Rassai Vijayam', 'Hara Vijayam', 'Hara Rassai Vijayam - Digital'], channel: 'DIGITAL', agents: ['Vinod'], outgoingDid: '8071439257' },
+  { did: '9071126947', projects: ['Hara Rassai Vijayam', 'Hara Vijayam', 'Hara Rassai Vijayam - ATL/BTL'], channel: 'ATL_BTL', agents: ['Vinod'], outgoingDid: '8071439583' },
   { did: '9071127087', projects: ['Lake Estate', 'Lake Estate - Digital'], channel: 'DIGITAL', agents: ['Chirag', 'Amar', 'Santhosh'], outgoingDid: '8071439584' },
   { did: '9071127140', projects: ['Lake Estate', 'Lake Estate - ATL/BTL'], channel: 'ATL_BTL', agents: ['Chirag', 'Amar', 'Santhosh'], outgoingDid: '8071439584' },
-  { did: '9071127154', projects: ['Primia', 'SA Global - Primia', 'SA Global - Primia - Digital'], channel: 'DIGITAL', agents: ['Vinod', 'Amar'], outgoingDid: '8071439585' },
-  { did: '9071127168', projects: ['SA Global - Verzure', 'SA Global - Verzure - Digital'], channel: 'DIGITAL', agents: ['Vinod', 'Amar'], outgoingDid: '8071439585' },
+  { did: '9071127154', projects: ['Primia', 'SA Global - Primia', 'SA Global - Primia - Digital'], channel: 'DIGITAL', agents: ['Vinod'], outgoingDid: '8071439585' },
+  { did: '9071127168', projects: ['SA Global - Verzure', 'SA Global - Verzure - Digital'], channel: 'DIGITAL', agents: ['Vinod'], outgoingDid: '8071439585' },
   { did: '9071130146', projects: ['Veda Vilasa'], channel: 'DIGITAL', agents: ['Chirag'], outgoingDid: '8071439584' },
   { did: '9071130169', projects: ['Quiet Estate'], channel: 'DIGITAL', agents: ['Santhosh'], outgoingDid: '8071439584' },
 ] satisfies Array<{
@@ -20,8 +20,15 @@ const routes = [
 }>
 
 const ADDITIVE_DIDS = ['9071130146', '9071130169']
+const APPROVED_ROUTING_UPDATE_DIDS = ['9071126875', '9071126947', '9071127154', '9071127168']
 const newOnly = process.argv.includes('--new-only')
-const routesToSeed = newOnly ? routes.filter(route => ADDITIVE_DIDS.includes(route.did)) : routes
+const approvedRoutingOnly = process.argv.includes('--approved-routing-only')
+if (newOnly && approvedRoutingOnly) throw new Error('Choose only one MCUBE seed mode')
+const routesToSeed = newOnly
+  ? routes.filter(route => ADDITIVE_DIDS.includes(route.did))
+  : approvedRoutingOnly
+    ? routes.filter(route => APPROVED_ROUTING_UPDATE_DIDS.includes(route.did))
+    : routes
 const normalizeName = (value: string) => value.trim().replace(/\s+/g, ' ').toLowerCase()
 
 async function main() {
@@ -31,10 +38,48 @@ async function main() {
   const updated: string[] = []
   const missing: string[] = []
 
-  await prisma.user.updateMany({
-    where: { email: 'santhosh@aaroviagroup.com' },
-    data: { phone: '+919187980591' },
-  })
+  if (!approvedRoutingOnly) {
+    await prisma.user.updateMany({
+      where: { email: 'santhosh@aaroviagroup.com' },
+      data: { phone: '+919187980591' },
+    })
+  }
+
+  if (approvedRoutingOnly) {
+    const vinods = users.filter(candidate => normalizeName(candidate.name) === normalizeName('Vinod'))
+    if (vinods.length !== 1) missing.push('Exactly one active user named Vinod')
+    const mappings = await prisma.incomingCallDid.findMany({
+      where: { did: { in: APPROVED_ROUTING_UPDATE_DIDS } },
+      select: { id: true, did: true },
+    })
+    const mappingsByDid = new Map(mappings.map(mapping => [mapping.did, mapping]))
+    const resolvedRoutes = routesToSeed.flatMap(route => {
+      const mapping = mappingsByDid.get(route.did)
+      const user = vinods.length === 1 ? vinods[0] : undefined
+      if (!mapping) missing.push(`Existing DID mapping: ${route.did}`)
+      if (!user) missing.push(`Active user: Vinod (DID ${route.did})`)
+      return mapping && user ? [{ route, mapping, user }] : []
+    })
+    if (missing.length) throw new Error(`Approved routing update could not be validated: ${missing.join('; ')}`)
+
+    await prisma.$transaction(async transaction => {
+      for (const { mapping, user } of resolvedRoutes) {
+        await transaction.incomingCallDidAgent.deleteMany({
+          where: { incomingCallDidId: mapping.id },
+        })
+        await transaction.incomingCallDidAgent.createMany({
+          data: [{
+            incomingCallDidId: mapping.id,
+            userId: user.id,
+            position: 0,
+          }],
+        })
+      }
+    })
+    updated.push(...APPROVED_ROUTING_UPDATE_DIDS)
+    console.info('[Voice] approved MCUBE agent assignments updated', { updated })
+    return
+  }
 
   for (const route of routesToSeed) {
     const project = route.projects

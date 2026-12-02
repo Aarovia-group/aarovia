@@ -3,6 +3,7 @@ import { z } from 'zod'
 import prisma from '../utils/prisma'
 import { notifyManagersOfNewLeads } from '../services/notification.service'
 import { assignProjectLeadRoundRobin } from '../services/project-lead-routing'
+import { findActiveLeadDuplicate, markLeadAsDuplicate } from '../services/lead-duplicate.service'
 
 const leadCaptureSchema = z.object({
   fullName: z.string().trim().min(2, 'Enter your full name.').max(120, 'Name is too long.'),
@@ -56,12 +57,15 @@ export const captureLakeEstateWebsiteLead = async (req: Request, res: Response) 
       })
     }
 
-    const duplicate = await prisma.lead.findFirst({
-      where: { mobile, isActive: true },
-      select: { id: true },
-    })
+    const result = await prisma.$transaction(async transaction => {
+      const duplicate = await findActiveLeadDuplicate(transaction, mobile)
+      if (duplicate) {
+        return {
+          duplicate: true,
+          lead: await markLeadAsDuplicate(transaction, duplicate.id, 'WEBSITE'),
+        }
+      }
 
-    const lead = await prisma.$transaction(async transaction => {
       const assignedToId = await assignProjectLeadRoundRobin(transaction, project.id)
       const createdLead = await transaction.lead.create({
         data: {
@@ -72,7 +76,6 @@ export const captureLakeEstateWebsiteLead = async (req: Request, res: Response) 
           status: 'NEW',
           projectId: project.id,
           assignedToId,
-          isDuplicate: Boolean(duplicate),
           remarks: [
             'Website lead',
             `Form: ${parsed.data.formType}`,
@@ -90,14 +93,16 @@ export const captureLakeEstateWebsiteLead = async (req: Request, res: Response) 
         },
       })
 
-      return createdLead
+      return { duplicate: false, lead: createdLead }
     })
 
-    await notifyManagersOfNewLeads([
-      { id: lead.id, name: lead.name, mobile: lead.mobile, source: lead.source },
-    ])
+    if (!result.duplicate) {
+      await notifyManagersOfNewLeads([
+        { id: result.lead.id, name: result.lead.name, mobile: result.lead.mobile, source: result.lead.source },
+      ])
+    }
 
-    return res.status(201).json({ success: true })
+    return res.status(result.duplicate ? 200 : 201).json({ success: true, duplicate: result.duplicate })
   } catch (error) {
     console.error('[Lake Estate Website Lead] Failed to create lead', error)
     return res.status(500).json({

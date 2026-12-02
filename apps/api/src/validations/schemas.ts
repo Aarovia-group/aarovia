@@ -34,7 +34,7 @@ export const createLeadSchema = z.object({
   email: z.string().email().optional().or(z.literal('')),
   budget: z.number().positive().optional().nullable(),
   city: z.string().optional(),
-  source: z.enum(['MAGICBRICKS', 'FACEBOOK', 'META_ADS', 'GOOGLE_ADS', 'ACRES_99', 'WEBSITE', 'DIRECT_CALL', 'WALK_IN', 'REFERRAL', 'WHATSAPP']),
+  source: z.enum(['MAGICBRICKS', 'FACEBOOK', 'META_ADS', 'GOOGLE_ADS', 'ACRES_99', 'CHANNEL_PARTNER', 'HOARDING', 'WOODEN_BOARDS', 'WEBSITE', 'DIRECT_CALL', 'WALK_IN', 'REFERRAL', 'WHATSAPP']),
   status: z.enum(['NEW', 'FOLLOWUP', 'INTERESTED', 'QUALIFIED', 'SITE_VISIT_FIXED', 'SITE_VISIT_DONE', 'OPPORTUNITY', 'OPPORTUNITY_FOLLOW', 'OPPORTUNITY_INTERESTED', 'OPPORTUNITY_NOT_INTERESTED', 'OPPORTUNITY_CLOSED', 'BOOKED']).optional(),
   propertyType: z.enum(['VILLA', 'APARTMENT', 'PLOT', 'FARMLAND', 'COMMERCIAL']).optional().nullable(),
   projectId: z.string().optional().nullable(),
@@ -47,6 +47,7 @@ export const createLeadSchema = z.object({
 export const updateLeadStatusSchema = z.object({
   status: z.enum(['NEW', 'FOLLOWUP', 'INTERESTED', 'QUALIFIED', 'SITE_VISIT_FIXED', 'SITE_VISIT_DONE', 'OPPORTUNITY', 'OPPORTUNITY_FOLLOW', 'OPPORTUNITY_INTERESTED', 'OPPORTUNITY_NOT_INTERESTED', 'OPPORTUNITY_CLOSED', 'BOOKED']),
   remarks: z.string().optional(),
+  nextFollowupDate: z.string().nullable().optional(),
 })
 
 // ============================================

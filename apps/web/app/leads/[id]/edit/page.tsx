@@ -1,6 +1,6 @@
 'use client'
 
-import { useParams, useRouter } from 'next/navigation'
+import { useParams, useRouter, useSearchParams } from 'next/navigation'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { AppLayout } from '@/components/layout/AppLayout'
 import { Button, Card, CardHeader, CardTitle, CardContent } from '@/components/ui/index'
@@ -33,7 +33,13 @@ type EditLeadFormValues = {
 export default function LeadEditPage() {
   const { id } = useParams<{ id: string }>()
   const router = useRouter()
+  const searchParams = useSearchParams()
   const queryClient = useQueryClient()
+  const requestedReturnTo = searchParams.get('returnTo')
+  const returnTo = requestedReturnTo && /^\/leads(?:[/?]|$)/.test(requestedReturnTo)
+    ? requestedReturnTo
+    : '/leads'
+  const detailHref = `/leads/${id}?returnTo=${encodeURIComponent(returnTo)}`
 
   const { data, isLoading } = useQuery({
     queryKey: ['lead', id],
@@ -82,7 +88,7 @@ export default function LeadEditPage() {
       queryClient.invalidateQueries({ queryKey: ['lead', id] })
       queryClient.invalidateQueries({ queryKey: ['leads'] })
       toast.success('Lead updated successfully')
-      router.push(`/leads/${id}`)
+      router.push(detailHref)
     },
     onError: () => toast.error('Failed to update lead'),
   })
@@ -132,7 +138,7 @@ export default function LeadEditPage() {
       subtitle="Update lead information"
       actions={
         <div className="flex gap-2">
-          <Link href={`/leads/${id}`}>
+          <Link href={detailHref}>
             <Button variant="ghost" size="sm" icon={<ArrowLeft className="w-3.5 h-3.5" />}>
               Cancel
             </Button>
@@ -272,7 +278,7 @@ export default function LeadEditPage() {
                   <div className="flex justify-between">
                     <span className="text-slate">Duplicate</span>
                     <span className={lead.isDuplicate ? 'text-red-400' : 'text-green-400'}>
-                      {lead.isDuplicate ? 'Yes' : 'No'}
+                      {lead.isDuplicate ? 'Duplicate' : 'No'}
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -287,7 +293,7 @@ export default function LeadEditPage() {
               <CardContent>
                 <p className="text-[10px] text-slate uppercase tracking-wide mb-3">Quick Actions</p>
                 <div className="space-y-2">
-                  <Link href={`/leads/${id}`}>
+                  <Link href={detailHref}>
                     <Button variant="ghost" size="sm" className="w-full justify-start text-xs">
                       View Lead Profile
                     </Button>

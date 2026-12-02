@@ -3,9 +3,10 @@ import { Request, Response } from 'express'
 import axios, { AxiosResponse } from 'axios'
 import { Prisma } from '@prisma/client'
 import prisma from '../utils/prisma'
-import { notifyManagersOfNewLeads } from '../services/notification.service'
+import { notifyManagersOfNewLeads, sendFollowupReminders } from '../services/notification.service'
 import { resolveMetaFormProject } from '../lib/metaFormProjectMap'
 import { assignProjectLeadRoundRobin } from '../services/project-lead-routing'
+import { findActiveLeadDuplicate, markLeadAsDuplicate } from '../services/lead-duplicate.service'
 
 type MetaLeadField = { name?: string; values?: string[] }
 export type MetaLeadDetails = {
@@ -179,7 +180,19 @@ export const storeMetaLead = async (
   }
 
   try {
-    const lead = await prisma.$transaction(async transaction => {
+    const result = await prisma.$transaction(async transaction => {
+      const duplicate = await findActiveLeadDuplicate(transaction, mobile)
+      if (duplicate) {
+        const existingLead = await markLeadAsDuplicate(transaction, duplicate.id, 'META_ADS')
+        if (context.webhookLogId) {
+          await transaction.metaWebhookLog.update({
+            where: { id: context.webhookLogId },
+            data: { status: 'DUPLICATE', leadId: existingLead.id, error: null },
+          })
+        }
+        return { duplicate: true, lead: existingLead }
+      }
+
       const assignedToId = await assignProjectLeadRoundRobin(transaction, projectId)
       const created = await transaction.lead.create({
         data: {
@@ -225,10 +238,11 @@ export const storeMetaLead = async (
           data: { status: 'PROCESSED', leadId: created.id, error: null },
         })
       }
-      return created
+      return { duplicate: false, lead: created }
     })
-    await notifyManagersOfNewLeads([{ id: lead.id, name: fields.name, mobile, source: 'META_ADS' }])
-    return { created: true, leadId: lead.id }
+    if (result.duplicate) return { created: false, leadId: result.lead.id }
+    await notifyManagersOfNewLeads([{ id: result.lead.id, name: fields.name, mobile, source: 'META_ADS' }])
+    return { created: true, leadId: result.lead.id }
   } catch (error) {
     if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'P2002') {
       const duplicate = await prisma.lead.findUnique({
@@ -479,12 +493,22 @@ export const runMetaLeadBackfill = async (req: Request, res: Response) => {
   }
 
   let logId: string | undefined
+  let followupReminderCount = 0
+  let followupReminderFailed = false
   try {
     const log = await prisma.metaWebhookLog.create({
       data: { rawPayload: { source: 'daily-cron' }, status: 'CRON_RUNNING' },
       select: { id: true },
     })
     logId = log.id
+
+    try {
+      const reminders = await sendFollowupReminders()
+      followupReminderCount = reminders.count
+    } catch (error) {
+      followupReminderFailed = true
+      console.error('[Follow-up Reminder] Daily reminder job failed', error instanceof Error ? error.name : 'unknown error')
+    }
 
     let imported = 0
     const app = await getMetaLeadAppConfig()
@@ -535,15 +559,33 @@ export const runMetaLeadBackfill = async (req: Request, res: Response) => {
     if (failedApps.length === appsWithTokens.length) throw new Error('Meta lead backfill failed for all configured apps')
     if (logId) {
       await updateWebhookLog(logId, {
-        status: failedApps.length ? 'CRON_PARTIAL' : 'CRON_PROCESSED',
-        error: failedApps.length ? `Backfill failed for Meta app(s): ${failedApps.join(', ')}` : null,
+        status: failedApps.length || followupReminderFailed ? 'CRON_PARTIAL' : 'CRON_PROCESSED',
+        error: [
+          failedApps.length ? `Backfill failed for Meta app(s): ${failedApps.join(', ')}` : '',
+          followupReminderFailed ? 'Follow-up reminder delivery failed' : '',
+        ].filter(Boolean).join('; ') || null,
       })
     }
-    return res.json({ success: true, imported, failedApps })
+    if (followupReminderFailed) {
+      return res.status(500).json({
+        success: false,
+        message: 'Daily follow-up reminder delivery failed.',
+        imported,
+        failedApps,
+        followupReminders: followupReminderCount,
+      })
+    }
+    return res.json({ success: true, imported, failedApps, followupReminders: followupReminderCount })
   } catch (error) {
-    if (logId) await reportWebhookLogFailure(logId, 'CRON_FAILED', 'Meta lead backfill failed')
+    if (logId) {
+      await reportWebhookLogFailure(
+        logId,
+        'CRON_FAILED',
+        followupReminderFailed ? 'Daily lead maintenance failed' : 'Meta lead backfill failed',
+      )
+    }
     if (axios.isAxiosError(error)) logGraphError('running daily lead backfill', error)
     else console.error('[Meta Lead] Daily backfill failed', error instanceof Error ? error.name : 'unknown error')
-    return res.status(500).json({ success: false, message: 'Meta lead backfill failed.' })
+    return res.status(500).json({ success: false, message: 'Daily lead maintenance failed.' })
   }
 }
